@@ -482,10 +482,66 @@ def run_optix_stream_training(args: argparse.Namespace, blender_bin: Path, world
     return summary
 
 
+def render_assembled_showcase(
+    blender_bin: Path,
+    manifest_path: Path,
+    out_path: Path,
+    tile: int = 420,
+    samples: int = 24,
+) -> Path:
+    """Render a 3x4 contact sheet of pre-assembled multi-asset KitBash3D worlds."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    world_items = list(manifest.items())
+    cols = max(len(w.get("cameras", [])) for _, w in world_items) if world_items else 4
+    rows = len(world_items)
+    label_h = 26
+    sheet = Image.new("RGB", (cols * tile, rows * (tile + label_h)), (12, 14, 20))
+    draw = ImageDraw.Draw(sheet)
+
+    with BlenderStreamRenderer(blender_bin) as r:
+        for row_idx, (wname, wcfg) in enumerate(world_items):
+            info = r._send({
+                "cmd": "load_world",
+                "world_name": wname,
+                "asset_path": wcfg["blend_path"],
+                "assembled": True,
+                "texture_roots": [],
+            })
+            print(f"[assembled] loaded {wname} in {info['load_ms']:.0f}ms tex={info['textures']}")
+            for col_idx, cam in enumerate(wcfg.get("cameras", [])[:cols]):
+                res = r._send({
+                    "cmd": "render_view",
+                    "camera_pos": cam["position"],
+                    "camera_target": cam["target"],
+                    "focal_mm": cam.get("focal_mm", 30.0),
+                    "mood": cam.get("mood", "assembled"),
+                    "samples": samples,
+                    "resolution": tile,
+                    "out_path": str(r._frame_path),
+                })
+                with Image.open(r._frame_path) as im:
+                    rgb = np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
+                label = f"{wname} | {cam['name']} ({res['render_ms']:.0f}ms)"
+                if cam.get("poster"):
+                    title, sub, acc = cam["poster"]
+                    rgb, _ = apply_cn_poster_overlay(rgb, title, sub, acc)
+                    label = f"{wname} | {cam['name']} + CN ({res['render_ms']:.0f}ms)"
+                ox, oy = col_idx * tile, row_idx * (tile + label_h)
+                sheet.paste(Image.fromarray(rgb, "RGB"), (ox, oy))
+                draw.rectangle([ox, oy + tile, ox + tile, oy + tile + label_h], fill=(20, 24, 32))
+                draw.text((ox + 6, oy + tile + 6), label, fill=(226, 232, 242))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path)
+    return out_path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zero-disk Blender Cycles OptiX KitBash3D bridge")
     parser.add_argument("--blender-bin", type=str, default=None)
-    parser.add_argument("--worlds-json", type=str, required=True)
+    parser.add_argument("--worlds-json", type=str, default=None)
+    parser.add_argument("--assembled-manifest", type=str, default=None)
+    parser.add_argument("--assembled-showcase", type=str, default=None)
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--showcase", type=str, default=None)
     parser.add_argument("--stream-steps", type=int, default=0)
@@ -500,6 +556,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     blender_bin = resolve_blender_bin(args.blender_bin)
+
+    if args.assembled_showcase and args.assembled_manifest:
+        out = render_assembled_showcase(
+            blender_bin,
+            Path(args.assembled_manifest),
+            Path(args.assembled_showcase),
+            tile=420,
+            samples=max(16, args.samples),
+        )
+        print(f"Wrote assembled showcase: {out}")
+        return 0
+
+    if not args.worlds_json:
+        parser.error("--worlds-json is required unless using --assembled-manifest/--assembled-showcase")
     worlds = load_worlds_config(args.worlds_json)
 
     if args.benchmark:

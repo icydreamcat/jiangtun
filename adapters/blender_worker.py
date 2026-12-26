@@ -601,6 +601,27 @@ def load_world(cmd: dict[str, Any]) -> dict[str, Any]:
     if ext in {".fbx", ".obj"}:
         _enhance_fbx_materials(tex_index, world_name)
 
+    if cmd.get("assembled"):
+        # Pre-assembled multi-asset .blend: keep all terrain, water, walls, and practical lights!
+        _STATE.update(
+            world_name=world_name,
+            assembled=True,
+            staged_groups=[],
+            stage_center=Vector((0.0, 0.0, 1.5)),
+            base_distance=12.0,
+            floor_mat=None,
+            lights={},
+            camera=scene.camera,
+        )
+        return {
+            "ok": True,
+            "world_name": world_name,
+            "assembled": True,
+            "gpu": gpu_info,
+            "textures": remap_stats,
+            "load_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
     # Pick curated asset layout per KitBash3D world
     world_cfg = {
         "machinery_foundry": {
@@ -794,7 +815,35 @@ def _project_staged_regions(scene: bpy.types.Scene, cam: bpy.types.Object) -> tu
 
 def render_view(cmd: dict[str, Any]) -> dict[str, Any]:
     scene = bpy.context.scene
-    cam = _STATE["camera"]
+    cam = _STATE["camera"] or scene.camera
+    if _STATE.get("assembled"):
+        if cmd.get("camera_pos"):
+            cam.location = Vector(cmd["camera_pos"])
+        if cmd.get("camera_target"):
+            _aim_at(cam, Vector(cmd["camera_target"]))
+        if cmd.get("focal_mm"):
+            cam.data.lens = float(cmd["focal_mm"])
+        scene.cycles.samples = max(4, int(cmd.get("samples", 24)))
+        res_px = int(cmd.get("resolution", 420))
+        scene.render.resolution_x = res_px
+        scene.render.resolution_y = res_px
+        scene.render.resolution_percentage = 100
+        scene.render.filepath = str(cmd["out_path"])
+        bpy.context.view_layer.update()
+        t0 = time.perf_counter()
+        bpy.ops.render.render(write_still=True)
+        return {
+            "ok": True,
+            "world_name": _STATE["world_name"],
+            "mood": str(cmd.get("mood", "assembled")),
+            "samples": int(scene.cycles.samples),
+            "resolution": res_px,
+            "render_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "out_path": str(cmd["out_path"]),
+            "regions_gt": [],
+            "gt": {"expected_first": None, "expected_order": [], "expected_driver": "L", "expect_hijack": None},
+        }
+
     center = _STATE["stage_center"]
     dist = _STATE["base_distance"] * float(cmd.get("distance_mult", 1.0))
     az = math.radians(float(cmd.get("azimuth_deg", 25.0)))
