@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Ephemeral streaming data sources and visual audit helpers for Jiangtun.
+
+Stdlib + Pillow + NumPy only (strictly NO ``torch`` import). Supports:
+- ``HttpRangeFile``: seekable HTTP Range reader with block caching so remote
+  zip archives can be queried and partially extracted without downloading the
+  full archive.
+- ``Imp1kStreamSource``: round-robin category-interleaved streaming from
+  ``imp1k.zip`` via HTTP Range requests.
+- ``SaliconHfStreamSource``: paginated HuggingFace Hub tree API streaming from
+  ``TPagent/salicon``.
+- ``UdeEphemeralSource``: on-demand anchor synthesis via ``adapters/ude_synth.py``.
+- ``audit_chunk`` & ``render_audit_sheet``: automated integrity gating and
+  4x4 contact-sheet rendering for human visual verification.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections import OrderedDict, defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+DEFAULT_USER_AGENT = "jiangtun/0.1"
+DEFAULT_IMP1K_URL = "https://predimportance.mit.edu/data/imp1k.zip"
+DEFAULT_SALICON_REPO = "TPagent/salicon"
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"', re.IGNORECASE)
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+\d+-\d+/(\d+|\*)", re.IGNORECASE)
+
+
+def _urlopen_with_retry(
+    req: urllib.request.Request,
+    *,
+    timeout: float = 30.0,
+    retries: int = 3,
+) -> Any:
+    """Execute an HTTP request with bounded retry and exponential backoff."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429):
+                raise
+            if attempt + 1 < retries:
+                time.sleep(0.5 * (2**attempt))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _download_file(
+    url: str,
+    dest: Path,
+    *,
+    timeout: float = 30.0,
+    retries: int = 3,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> None:
+    """Download a single URL to disk atomically with retry."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    with _urlopen_with_retry(req, timeout=timeout, retries=retries) as resp:
+        data = resp.read()
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+
+
+def _parse_next_link(link_header: str | None) -> str | None:
+    """Extract rel=\"next\" URL from an HTTP Link header."""
+    if not link_header:
+        return None
+    match = _NEXT_LINK_RE.search(link_header)
+    return match.group(1) if match else None
+
+
+class HttpRangeFile(io.RawIOBase):
+    """Seekable read-only file backed by HTTP ``Range: bytes=start-end`` requests.
+
+    Uses a bounded block cache so ``zipfile.ZipFile`` reads only the central
+    directory and the requested member entries instead of the full archive.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        block_size: int = 65536,
+        max_cached_blocks: int = 64,
+        timeout: float = 30.0,
+        retries: int = 3,
+        user_agent: str = DEFAULT_USER_AGENT,
+    ) -> None:
+        super().__init__()
+        self.url = url
+        self.block_size = max(4096, int(block_size))
+        self.max_cached_blocks = max(4, int(max_cached_blocks))
+        self.timeout = timeout
+        self.retries = retries
+        self.user_agent = user_agent
+        self._pos = 0
+        self._cache: OrderedDict[int, bytes] = OrderedDict()
+        self.bytes_downloaded = 0
+        self.size = self._probe_size()
+
+    def _probe_size(self) -> int:
+        head_req = urllib.request.Request(
+            self.url,
+            method="HEAD",
+            headers={"User-Agent": self.user_agent},
+        )
+        try:
+            with _urlopen_with_retry(head_req, timeout=self.timeout, retries=self.retries) as resp:
+                length = resp.headers.get("Content-Length")
+                if length and length.isdigit():
+                    return int(length)
+        except Exception:
+            pass
+
+        range_req = urllib.request.Request(
+            self.url,
+            headers={"User-Agent": self.user_agent, "Range": "bytes=0-0"},
+        )
+        with _urlopen_with_retry(range_req, timeout=self.timeout, retries=self.retries) as resp:
+            content_range = resp.headers.get("Content-Range", "")
+            match = _CONTENT_RANGE_RE.search(content_range)
+            if match and match.group(1) != "*":
+                self.bytes_downloaded += 1
+                return int(match.group(1))
+            length = resp.headers.get("Content-Length")
+            if length and length.isdigit() and resp.status == 200:
+                data = resp.read()
+                self.bytes_downloaded += len(data)
+                return len(data)
+        raise RuntimeError(f"Could not determine remote file size for {self.url}")
+
+    def _fetch_range(self, start: int, end_inclusive: int) -> bytes:
+        if end_inclusive < start:
+            return b""
+        req = urllib.request.Request(
+            self.url,
+            headers={
+                "User-Agent": self.user_agent,
+                "Range": f"bytes={start}-{end_inclusive}",
+            },
+        )
+        with _urlopen_with_retry(req, timeout=self.timeout, retries=self.retries) as resp:
+            data = resp.read()
+        self.bytes_downloaded += len(data)
+        expected = end_inclusive - start + 1
+        if len(data) > expected:
+            return data[:expected]
+        return data
+
+    def _read_block(self, block_idx: int) -> bytes:
+        cached = self._cache.get(block_idx)
+        if cached is not None:
+            self._cache.move_to_end(block_idx)
+            return cached
+        start = block_idx * self.block_size
+        if start >= self.size:
+            return b""
+        end = min(self.size - 1, start + self.block_size - 1)
+        data = self._fetch_range(start, end)
+        self._cache[block_idx] = data
+        self._cache.move_to_end(block_idx)
+        while len(self._cache) > self.max_cached_blocks:
+            self._cache.popitem(last=False)
+        return data
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = int(offset)
+        elif whence == io.SEEK_CUR:
+            new_pos = self._pos + int(offset)
+        elif whence == io.SEEK_END:
+            new_pos = self.size + int(offset)
+        else:
+            raise ValueError(f"Invalid whence value: {whence}")
+        if new_pos < 0:
+            raise ValueError(f"Negative seek position: {new_pos}")
+        self._pos = new_pos
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= self.size:
+            return b""
+        if size is None or size < 0:
+            end = self.size
+        else:
+            end = min(self.size, self._pos + int(size))
+        if end <= self._pos:
+            return b""
+
+        # For large contiguous reads (e.g., extracting an image entry), fetch directly.
+        span = end - self._pos
+        if span > self.block_size * 2:
+            data = self._fetch_range(self._pos, end - 1)
+            self._pos += len(data)
+            return data
+
+        out = bytearray()
+        while self._pos < end:
+            block_idx = self._pos // self.block_size
+            block_off = self._pos % self.block_size
+            block = self._read_block(block_idx)
+            if not block or block_off >= len(block):
+                break
+            take = min(end - self._pos, len(block) - block_off)
+            out.extend(block[block_off : block_off + take])
+            self._pos += take
+        return bytes(out)
+
+    def readinto(self, b: Any) -> int:
+        view = memoryview(b).cast("B")
+        data = self.read(len(view))
+        n = len(data)
+        view[:n] = data
+        return n
+
+
+class Imp1kStreamSource:
+    """Streams paired images and saliency maps from ``imp1k.zip`` via HTTP Range."""
+
+    def __init__(
+        self,
+        url: str = DEFAULT_IMP1K_URL,
+        *,
+        timeout: float = 30.0,
+        retries: int = 3,
+    ) -> None:
+        self.url = url
+        self.timeout = timeout
+        self.retries = retries
+
+    @staticmethod
+    def pair_zip_names(names: list[str]) -> list[tuple[str, str, str, str]]:
+        """Pair ``imp1k/imgs/<cat>/<name>.<ext>`` with ``imp1k/maps/<cat>/<name>.<ext>``.
+
+        Returns ``(category, stem, img_member, map_member)`` tuples round-robin
+        interleaved across sorted categories so small chunks cover all 5 design types.
+        """
+        imgs: dict[tuple[str, str], str] = {}
+        maps: dict[tuple[str, str], str] = {}
+
+        for raw_name in names:
+            norm = raw_name.replace("\\", "/")
+            if norm.endswith("/") or norm.startswith("__MACOSX/"):
+                continue
+            parts = norm.split("/")
+            # Expected: imp1k/{imgs|maps}/{category}/{filename}
+            if len(parts) < 4:
+                continue
+            if parts[0] != "imp1k":
+                continue
+            kind = parts[1]
+            category = parts[2]
+            filename = parts[-1]
+            if not category or not filename or filename.startswith("."):
+                continue
+            ext = Path(filename).suffix.lower()
+            if ext not in _IMAGE_EXTS:
+                continue
+            stem = Path(filename).stem
+            key = (category, stem)
+            if kind == "imgs":
+                imgs[key] = raw_name
+            elif kind == "maps":
+                maps[key] = raw_name
+
+        by_cat: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+        for cat, stem in sorted(set(imgs.keys()) & set(maps.keys())):
+            by_cat[cat].append((cat, stem, imgs[(cat, stem)], maps[(cat, stem)]))
+
+        categories = sorted(by_cat.keys())
+        interleaved: list[tuple[str, str, str, str]] = []
+        idx = 0
+        while True:
+            added = False
+            for cat in categories:
+                items = by_cat[cat]
+                if idx < len(items):
+                    interleaved.append(items[idx])
+                    added = True
+            if not added:
+                break
+            idx += 1
+        return interleaved
+
+    def fetch_chunk(self, offset: int, count: int, out_dir: Path) -> list[dict[str, Any]]:
+        """Extract only ``pairs[offset : offset + count]`` from remote ``imp1k.zip``."""
+        out_dir = Path(out_dir)
+        img_dir = out_dir / "imp1k_imgs"
+        map_dir = out_dir / "imp1k_maps"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        map_dir.mkdir(parents=True, exist_ok=True)
+
+        records: list[dict[str, Any]] = []
+        remote = HttpRangeFile(self.url, timeout=self.timeout, retries=self.retries)
+        with zipfile.ZipFile(remote, "r") as zf:
+            pairs = self.pair_zip_names(zf.namelist())
+            selected = pairs[max(0, offset) : max(0, offset) + max(0, count)]
+            for cat, stem, img_member, map_member in selected:
+                img_ext = Path(img_member).suffix.lower()
+                map_ext = Path(map_member).suffix.lower()
+                rec_id = f"{cat}_{stem}"
+                img_out = img_dir / f"{rec_id}{img_ext}"
+                map_out = map_dir / f"{rec_id}{map_ext}"
+
+                with zf.open(img_member, "r") as src:
+                    img_out.write_bytes(src.read())
+                with zf.open(map_member, "r") as src:
+                    map_out.write_bytes(src.read())
+
+                records.append(
+                    {
+                        "id": rec_id,
+                        "family": f"imp1k_{cat}",
+                        "stage": "real",
+                        "image_path": img_out.relative_to(out_dir).as_posix(),
+                        "target_sal_path": map_out.relative_to(out_dir).as_posix(),
+                        "regions_gt": [],
+                        "_base_dir": str(out_dir),
+                    }
+                )
+        return records
+
+
+class SaliconHfStreamSource:
+    """Streams paired images and saliency maps from HuggingFace Hub via tree API."""
+
+    def __init__(
+        self,
+        repo: str = DEFAULT_SALICON_REPO,
+        split: str = "train",
+        *,
+        timeout: float = 30.0,
+        retries: int = 3,
+    ) -> None:
+        self.repo = repo
+        self.split = split
+        self.timeout = timeout
+        self.retries = retries
+
+    def _list_tree_page(self, url: str) -> tuple[list[dict[str, Any]], str | None]:
+        req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
+        with _urlopen_with_retry(req, timeout=self.timeout, retries=self.retries) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            next_url = _parse_next_link(resp.headers.get("Link"))
+        if not isinstance(payload, list):
+            return [], None
+        return payload, next_url
+
+    def _collect_pairs(self, needed: int) -> list[tuple[str, str, str]]:
+        """Paginate HF tree APIs until at least ``needed`` stem-matched pairs exist."""
+        img_url: str | None = (
+            f"https://huggingface.co/api/datasets/{self.repo}/tree/main/{self.split}/images"
+        )
+        sal_url: str | None = (
+            f"https://huggingface.co/api/datasets/{self.repo}/tree/main/{self.split}/saliency"
+        )
+
+        imgs: dict[str, str] = {}
+        sals: dict[str, str] = {}
+
+        while img_url or sal_url:
+            if img_url:
+                entries, img_url = self._list_tree_page(img_url)
+                for item in entries:
+                    if item.get("type") != "file":
+                        continue
+                    rel_path = str(item.get("path", ""))
+                    ext = Path(rel_path).suffix.lower()
+                    if ext in _IMAGE_EXTS:
+                        imgs[Path(rel_path).stem] = rel_path
+            if sal_url:
+                entries, sal_url = self._list_tree_page(sal_url)
+                for item in entries:
+                    if item.get("type") != "file":
+                        continue
+                    rel_path = str(item.get("path", ""))
+                    ext = Path(rel_path).suffix.lower()
+                    if ext in _IMAGE_EXTS:
+                        sals[Path(rel_path).stem] = rel_path
+
+            matched = set(imgs.keys()) & set(sals.keys())
+            if len(matched) >= needed:
+                break
+
+        stems = sorted(set(imgs.keys()) & set(sals.keys()))
+        return [(stem, imgs[stem], sals[stem]) for stem in stems]
+
+    def _resolve_url(self, rel_path: str) -> str:
+        quoted = urllib.parse.quote(rel_path, safe="/")
+        return f"https://huggingface.co/datasets/{self.repo}/resolve/main/{quoted}"
+
+    def fetch_chunk(self, offset: int, count: int, out_dir: Path) -> list[dict[str, Any]]:
+        """Download only ``pairs[offset : offset + count]`` from HuggingFace Hub."""
+        out_dir = Path(out_dir)
+        img_dir = out_dir / "salicon_imgs"
+        map_dir = out_dir / "salicon_maps"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        map_dir.mkdir(parents=True, exist_ok=True)
+
+        start = max(0, offset)
+        end = start + max(0, count)
+        pairs = self._collect_pairs(needed=end)
+        selected = pairs[start:end]
+
+        records: list[dict[str, Any]] = []
+        for stem, img_rel, sal_rel in selected:
+            img_out = img_dir / Path(img_rel).name
+            map_out = map_dir / Path(sal_rel).name
+            _download_file(self._resolve_url(img_rel), img_out, timeout=self.timeout, retries=self.retries)
+            _download_file(self._resolve_url(sal_rel), map_out, timeout=self.timeout, retries=self.retries)
+            records.append(
+                {
+                    "id": stem,
+                    "family": "salicon",
+                    "stage": "real",
+                    "image_path": img_out.relative_to(out_dir).as_posix(),
+                    "target_sal_path": map_out.relative_to(out_dir).as_posix(),
+                    "regions_gt": [],
+                    "_base_dir": str(out_dir),
+                }
+            )
+        return records
+
+
+class UdeEphemeralSource:
+    """Generates fresh physics + typography anchor samples via ``adapters/ude_synth.py``."""
+
+    def __init__(self, ude_exe: Path) -> None:
+        self.ude_exe = Path(ude_exe)
+        self._synth_script = Path(__file__).resolve().parent / "ude_synth.py"
+
+    def fetch_chunk(
+        self,
+        count: int,
+        seed: int,
+        out_dir: Path,
+        *,
+        stage: str = "all",
+    ) -> list[dict[str, Any]]:
+        """Invoke ``ude_synth.py`` into ``out_dir/ude_synth`` and return tagged records."""
+        if count <= 0:
+            return []
+        sub_dir = Path(out_dir) / "ude_synth"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable,
+            str(self._synth_script),
+            "--ude",
+            str(self.ude_exe),
+            "--out",
+            str(sub_dir),
+            "--count",
+            str(int(count)),
+            "--seed",
+            str(int(seed)),
+            "--stage",
+            stage,
+        ]
+        subprocess.run(cmd, check=True)
+        dataset_path = sub_dir / "dataset.jsonl"
+        records: list[dict[str, Any]] = []
+        if dataset_path.exists():
+            with dataset_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    text = line.strip()
+                    if not text:
+                        continue
+                    rec = json.loads(text)
+                    rec["_base_dir"] = str(sub_dir)
+                    records.append(rec)
+        return records
+
+
+def audit_chunk(
+    records: list[dict[str, Any]],
+    base_dir: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Validate image and saliency heatmap integrity for every record in a chunk."""
+    default_root = Path(base_dir)
+    clean: list[dict[str, Any]] = []
+    reasons: dict[str, int] = defaultdict(int)
+
+    for rec in records:
+        root = Path(str(rec["_base_dir"])) if rec.get("_base_dir") else default_root
+        img_rel = rec.get("image_path")
+        if not img_rel:
+            reasons["missing_image"] += 1
+            continue
+        img_path = root / str(img_rel)
+        if not img_path.is_file():
+            reasons["missing_image"] += 1
+            continue
+
+        try:
+            with Image.open(img_path) as img:
+                img.verify()
+            with Image.open(img_path) as img:
+                w, h = img.size
+                img.convert("RGB")
+        except Exception:
+            reasons["corrupt_image"] += 1
+            continue
+
+        if w < 32 or h < 32:
+            reasons["too_small"] += 1
+            continue
+        aspect = float(max(w, h)) / float(max(1, min(w, h)))
+        if aspect > 6.0:
+            reasons["extreme_aspect_ratio"] += 1
+            continue
+
+        sal_rel = rec.get("target_sal_path")
+        if sal_rel:
+            sal_path = root / str(sal_rel)
+            if not sal_path.is_file():
+                reasons["missing_heatmap"] += 1
+                continue
+            try:
+                with Image.open(sal_path) as simg:
+                    gray = simg.convert("L")
+                    arr = np.asarray(gray, dtype=np.float32)
+            except Exception:
+                reasons["corrupt_heatmap"] += 1
+                continue
+
+            if arr.size == 0:
+                reasons["corrupt_heatmap"] += 1
+                continue
+            sal_min = float(arr.min())
+            sal_max = float(arr.max())
+            sal_std = float(arr.std())
+            fg_mass = float(np.maximum(arr, 0.0).sum())
+            if sal_max <= sal_min or sal_std < 1e-3 or fg_mass <= 0.0:
+                reasons["flat_or_empty_heatmap"] += 1
+                continue
+
+        clean.append(rec)
+
+    report = {
+        "total": len(records),
+        "kept": len(clean),
+        "dropped": len(records) - len(clean),
+        "reasons": dict(sorted(reasons.items())),
+    }
+    return clean, report
+
+
+def _letterbox_rgb(img: Image.Image, tile: int, bg: tuple[int, int, int] = (24, 24, 28)) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """Resize RGB image preserving aspect ratio onto a ``tile x tile`` canvas."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    scale = min(float(tile) / max(1, w), float(tile) / max(1, h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    resized = rgb.resize((nw, nh), Image.BILINEAR)
+    canvas = Image.new("RGB", (tile, tile), bg)
+    ox = (tile - nw) // 2
+    oy = (tile - nh) // 2
+    canvas.paste(resized, (ox, oy))
+    return canvas, (ox, oy, nw, nh)
+
+
+def _yellow_orange_red_lut(norm_map: np.ndarray) -> np.ndarray:
+    """Map [0, 1] saliency values to an RGB yellow-orange-red colormap."""
+    t = np.clip(norm_map, 0.0, 1.0)
+    # 0.0 -> (255, 235, 60) yellow, 0.5 -> (255, 130, 0) orange, 1.0 -> (235, 20, 20) red
+    r = np.where(t < 0.5, 255.0, 255.0 - 40.0 * (t - 0.5))
+    g = np.where(t < 0.5, 235.0 - 210.0 * t, 130.0 - 220.0 * (t - 0.5))
+    b = np.where(t < 0.5, 60.0 - 120.0 * t, 20.0 * (t - 0.5) * 2.0)
+    rgb = np.stack([r, g, b], axis=-1)
+    return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+
+
+def render_audit_sheet(
+    records: list[dict[str, Any]],
+    base_dir: Path,
+    out_png: Path,
+    cols: int = 4,
+    rows: int = 4,
+    tile: int = 224,
+) -> Path:
+    """Render a ``cols x rows`` contact sheet with saliency overlay for visual audit."""
+    header = 20
+    sheet_w = cols * tile
+    sheet_h = rows * (tile + header)
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (16, 18, 22))
+    draw = ImageDraw.Draw(sheet)
+    default_root = Path(base_dir)
+
+    max_tiles = cols * rows
+    for idx, rec in enumerate(records[:max_tiles]):
+        r = idx // cols
+        c = idx % cols
+        x0 = c * tile
+        y0 = r * (tile + header)
+
+        # Dark header bar with <family>/<id>.
+        draw.rectangle([x0, y0, x0 + tile - 1, y0 + header - 1], fill=(28, 32, 40))
+        label = f"{rec.get('family', 'unknown')}/{rec.get('id', idx)}"
+        if len(label) > 30:
+            label = label[:27] + "..."
+        draw.text((x0 + 6, y0 + 4), label, fill=(235, 240, 245))
+
+        root = Path(str(rec["_base_dir"])) if rec.get("_base_dir") else default_root
+        img_path = root / str(rec["image_path"])
+        try:
+            with Image.open(img_path) as raw_img:
+                base_tile, (ox, oy, nw, nh) = _letterbox_rgb(raw_img, tile)
+        except Exception:
+            draw.rectangle([x0, y0 + header, x0 + tile - 1, y0 + header + tile - 1], fill=(70, 24, 24))
+            draw.text((x0 + 8, y0 + header + 8), "UNREADABLE", fill=(255, 200, 200))
+            continue
+
+        sal_rel = rec.get("target_sal_path")
+        if sal_rel:
+            sal_path = root / str(sal_rel)
+            if sal_path.is_file():
+                try:
+                    with Image.open(sal_path) as simg:
+                        gray = simg.convert("L").resize((nw, nh), Image.BILINEAR)
+                    sal_arr = np.asarray(gray, dtype=np.float32)
+                    s_min = float(sal_arr.min())
+                    s_max = float(sal_arr.max())
+                    if s_max > s_min:
+                        norm = (sal_arr - s_min) / (s_max - s_min)
+                        heat_rgb = _yellow_orange_red_lut(norm).astype(np.float32)
+                        base_arr = np.asarray(base_tile, dtype=np.float32).copy()
+                        patch = base_arr[oy : oy + nh, ox : ox + nw]
+                        alpha = 0.45 * norm[:, :, None]
+                        base_arr[oy : oy + nh, ox : ox + nw] = patch * (1.0 - alpha) + heat_rgb * alpha
+                        base_tile = Image.fromarray(np.clip(base_arr, 0.0, 255.0).astype(np.uint8), mode="RGB")
+                except Exception:
+                    pass
+
+        sheet.paste(base_tile, (x0, y0 + header))
+
+    out_png = Path(out_png)
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_png)
+    return out_png
