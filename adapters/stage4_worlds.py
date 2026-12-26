@@ -1120,6 +1120,75 @@ ARCHETYPE_MOODS: dict[str, dict[str, dict[str, Any]]] = {
 }
 
 
+MATERIAL_THEMES: tuple[str, ...] = (
+    "nordic_wood_fabric",
+    "industrial_concrete_metal",
+    "glossy_lacquer_glass",
+)
+
+
+def apply_material_theme(spec: dict[str, Any], theme: str) -> dict[str, Any]:
+    """Return a deep copy of ``spec`` with non-textured, non-emissive materials themed."""
+    import copy
+
+    if theme not in MATERIAL_THEMES:
+        raise ValueError(f"Unknown material_theme '{theme}'; expected one of {MATERIAL_THEMES}")
+    out = copy.deepcopy(spec)
+    scene = out["scene"]
+    for idx, obj in enumerate(scene["objects"]):
+        if "material_graph" in obj:
+            continue
+        mat = dict(obj.get("material") or {})
+        emissive = float(mat.get("emissive", obj.get("emissive", 0.0)))
+        if emissive > 0.15:
+            continue
+        shape = obj.get("shape", "box")
+        sx, sy, sz = (float(v) for v in obj.get("size", [1.0, 1.0, 1.0]))
+        py = float(obj.get("position", [0.0, 0.0, 0.0])[1])
+        area_xz = sx * sz
+        is_floor_or_large = area_xz >= 6.0 and sy <= 0.25
+        is_accent = shape == "sphere" or (max(sx, sy, sz) <= 0.75 and py >= 0.4)
+
+        if theme == "nordic_wood_fabric":
+            if is_floor_or_large:
+                mat.update(roughness=0.58, metalness=0.0, specular=0.22, transmission=0.0, ior=1.45)
+                obj["reflectivity"] = 0.0
+            elif is_accent:
+                mat.update(roughness=0.46, metalness=0.05, specular=0.38, transmission=0.0, ior=1.48)
+                obj["reflectivity"] = 0.05
+            else:
+                mat.update(roughness=0.88, metalness=0.0, specular=0.14, transmission=0.0, ior=1.42)
+                obj["reflectivity"] = 0.0
+        elif theme == "industrial_concrete_metal":
+            if is_floor_or_large:
+                mat.update(roughness=0.86, metalness=0.04, specular=0.28, transmission=0.0, ior=1.50)
+                obj["reflectivity"] = 0.04
+            elif is_accent or (idx % 3 == 0 and area_xz < 2.5):
+                mat.update(roughness=0.24, metalness=0.86, specular=0.82, transmission=0.0, ior=1.60)
+                obj["reflectivity"] = 0.78
+            else:
+                mat.update(roughness=0.68, metalness=0.18, specular=0.42, transmission=0.0, ior=1.50)
+                obj["reflectivity"] = 0.12
+        elif theme == "glossy_lacquer_glass":
+            if is_floor_or_large:
+                mat.update(roughness=0.09, metalness=0.08, specular=0.88, transmission=0.0, ior=1.54)
+                obj["reflectivity"] = 0.28
+            elif shape == "sphere" and sx <= 0.65:
+                mat.update(roughness=0.06, metalness=0.0, specular=0.92, transmission=0.72, ior=1.52)
+                obj["reflectivity"] = 0.12
+            elif is_accent and idx % 2 == 0:
+                mat.update(roughness=0.07, metalness=0.92, specular=0.95, transmission=0.0, ior=1.60)
+                obj["reflectivity"] = 0.88
+            else:
+                mat.update(roughness=0.16, metalness=0.12, specular=0.82, transmission=0.0, ior=1.52)
+                obj["reflectivity"] = 0.22
+        obj["material"] = mat
+
+    validate_scene3d_schema(scene)
+    out.setdefault("meta", {})["material_theme"] = theme
+    return out
+
+
 def build_archetype_scene(
     archetype: str,
     camera_preset: str | None = None,
@@ -1130,6 +1199,7 @@ def build_archetype_scene(
     quality: str = "draft",
     seed: int = 42,
     jitter: float = 0.0,
+    material_theme: str | None = None,
 ) -> dict[str, Any]:
     """Build any Stage 4 archetype by name with default camera/mood fallbacks."""
     if archetype not in STAGE4_ARCHETYPES:
@@ -1137,18 +1207,53 @@ def build_archetype_scene(
     cam = camera_preset or next(iter(ARCHETYPE_CAMERAS[archetype].keys()))
     md = mood or next(iter(ARCHETYPE_MOODS[archetype].keys()))
     if archetype == "gallery_exhibition":
-        return build_gallery_exhibition(
+        spec = build_gallery_exhibition(
             camera_preset=cam, mood=md, texture_dir=texture_dir, size=size, mode=mode, quality=quality, seed=seed, jitter=jitter
         )
-    if archetype == "cozy_studio_room":
+    elif archetype == "cozy_studio_room":
         spec = build_studio_room(
             camera_preset=cam, mood=md, texture_dir=texture_dir, size=size, mode=mode, quality=quality, seed=seed, jitter=jitter
         )
         spec["meta"]["archetype"] = "cozy_studio_room"
-        return spec
-    return build_night_street_kiosk(
-        camera_preset=cam, mood=md, texture_dir=texture_dir, size=size, mode=mode, quality=quality, seed=seed, jitter=jitter
+    else:
+        spec = build_night_street_kiosk(
+            camera_preset=cam, mood=md, texture_dir=texture_dir, size=size, mode=mode, quality=quality, seed=seed, jitter=jitter
+        )
+    if material_theme is not None:
+        spec = apply_material_theme(spec, material_theme)
+    return spec
+
+
+def generate_material_counterfactual_pair(
+    archetype: str,
+    camera_preset: str | None = None,
+    mood: str | None = None,
+    texture_dir: str | Path | None = None,
+    themes: tuple[str, str] = ("nordic_wood_fabric", "glossy_lacquer_glass"),
+    size: int = 256,
+    mode: str = "raytrace",
+    quality: str = "draft",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build a matched scene pair differing only in physical surface material theme."""
+    base = build_archetype_scene(
+        archetype=archetype,
+        camera_preset=camera_preset,
+        mood=mood,
+        texture_dir=texture_dir,
+        size=size,
+        mode=mode,
+        quality=quality,
+        seed=seed,
+        jitter=0.0,
     )
+    return {
+        "kind": "material_theme_swap",
+        "themes": list(themes),
+        "expected_shift": "shift",
+        "a": apply_material_theme(base, themes[0]),
+        "b": apply_material_theme(base, themes[1]),
+    }
 
 
 def sample_archetype_view(

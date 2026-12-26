@@ -95,5 +95,33 @@ class Stage4WorldsTests(unittest.TestCase):
             self.assertEqual(seen_archetypes, set(STAGE4_ARCHETYPES))
 
 
+    def test_material_themes_and_counterfactual_pair(self) -> None:
+        from adapters.stage4_worlds import MATERIAL_THEMES, generate_material_counterfactual_pair
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = generate_material_counterfactual_pair(
+                "gallery_exhibition",
+                camera_preset="gallery_wide",
+                mood="museum_daylight",
+                texture_dir=tmp,
+                themes=("nordic_wood_fabric", "glossy_lacquer_glass"),
+                size=256,
+            )
+            self.assertEqual(pair["kind"], "material_theme_swap")
+            validate_scene3d_schema(pair["a"]["scene"])
+            validate_scene3d_schema(pair["b"]["scene"])
+            objs_a = pair["a"]["scene"]["objects"]
+            objs_b = pair["b"]["scene"]["objects"]
+            rough_a = [o["material"]["roughness"] for o in objs_a if "material_graph" not in o and o.get("material")]
+            rough_b = [o["material"]["roughness"] for o in objs_b if "material_graph" not in o and o.get("material")]
+            trans_b = [o["material"].get("transmission", 0.0) for o in objs_b if "material_graph" not in o and o.get("material")]
+            self.assertGreater(sum(rough_a) / len(rough_a), sum(rough_b) / len(rough_b))
+            self.assertGreater(max(trans_b), 0.5)
+            for theme in MATERIAL_THEMES:
+                s = build_archetype_scene("gallery_exhibition", texture_dir=tmp, size=256, material_theme=theme)
+                validate_scene3d_schema(s["scene"])
+                self.assertEqual(s["meta"]["material_theme"], theme)
+
+
 if __name__ == "__main__":
     unittest.main()
