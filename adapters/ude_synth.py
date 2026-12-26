@@ -31,9 +31,13 @@ COLOR_FAMILIES = (
     "hijack_pair",
     "chroma_override",
 )
+LAYOUT_FAMILIES = (
+    "poster_typography",
+)
 FAMILIES = NOTAN_FAMILIES + COLOR_FAMILIES
+ALL_FAMILIES = FAMILIES + LAYOUT_FAMILIES
 PAIRED_FAMILIES = ("noise_invariance", "hijack_pair", "chroma_override")
-STAGES = ("all", "notan", "color")
+STAGES = ("all", "notan", "color", "layout")
 
 BG_NOTAN = "#161616"
 BG_DARK = "#14181E"
@@ -42,8 +46,12 @@ CHROMA_OVERRIDE_ACCENTS = ("#FF3B1F", "#C3FF38", "#00E5FF")
 
 
 def family_stage(family: str) -> str:
-    """Return curriculum stage ('notan' or 'color') for a scene family."""
-    return "notan" if family in NOTAN_FAMILIES else "color"
+    """Return curriculum stage ('notan', 'color', or 'layout') for a scene family."""
+    if family in NOTAN_FAMILIES:
+        return "notan"
+    if family in LAYOUT_FAMILIES:
+        return "layout"
+    return "color"
 
 
 def _parse_hex_rgb(color: str) -> tuple[int, int, int]:
@@ -540,6 +548,121 @@ def _build_chroma_override_pair(
     return [notan_base, chroma_boosted]
 
 
+def _build_poster_typography(
+    rng: random.Random,
+    idx: int,
+    size: int,
+    margin: int,
+) -> dict[str, Any]:
+    """Layout poster scene with container card, bold title, muted meta, and accent badge."""
+    dark_card = (idx % 2 == 0)
+    bg = "#0E1116" if dark_card else "#E6E8EC"
+    card_fill = "#1B212C" if dark_card else "#FAFAFC"
+    title_color = "#F4F6FA" if dark_card else "#14181F"
+    meta_color = "#8A94A6" if dark_card else "#5C6574"
+
+    vivid_badge = ((idx // 2) % 2 == 1)
+    if vivid_badge:
+        badge_fill = VIVID_HUES[idx % len(VIVID_HUES)]
+    else:
+        badge_fill = "#3A4250" if dark_card else "#C8CDD6"
+
+    card_x = margin
+    card_y = margin
+    card_w = size - 2 * margin
+    card_h = size - 2 * margin
+    pad_x = max(12, int(round(card_w * 0.09)))
+    pad_y = max(12, int(round(card_h * 0.10)))
+    inner_w = max(40, card_w - 2 * pad_x)
+
+    # Top-left small accent pill/tag.
+    badge_w = max(24, int(round(inner_w * rng.uniform(0.18, 0.28))))
+    badge_h = max(10, int(round(card_h * rng.uniform(0.06, 0.09))))
+    badge_x = card_x + pad_x
+    badge_y = card_y + pad_y
+
+    # Large bold display headline with high contrast vs card.
+    title_size = max(20, int(round(size * rng.uniform(0.11, 0.15))))
+    title_x = card_x + pad_x
+    title_y = badge_y + badge_h + max(10, int(round(card_h * 0.07)))
+    title_w = inner_w
+    title_h = max(title_size + 12, int(round(card_h * 0.28)))
+    headline = rng.choice(("FORM", "GRID", "TONE", "APEX", "WAVE", "ECHO"))
+
+    # Smaller muted subtitle/date text below the title.
+    meta_size = max(10, int(round(size * rng.uniform(0.045, 0.06))))
+    meta_x = card_x + pad_x
+    meta_y = min(card_y + card_h - pad_y - meta_size - 6, title_y + title_h + max(8, int(round(card_h * 0.06))))
+    meta_w = max(32, int(round(inner_w * rng.uniform(0.55, 0.80))))
+    meta_h = max(meta_size + 8, int(round(card_h * 0.12)))
+    meta_text = rng.choice(("ISSUE 04 · 2026", "EDITION 12", "STUDIO ARCHIVE", "VOLUME III"))
+
+    effects: list[dict[str, Any]] = []
+    if idx % 3 == 0:
+        effects.append(
+            {
+                "layer": "card",
+                "type": "dropShadow",
+                "dx": 0,
+                "dy": 8,
+                "blur": 18,
+                "color": "#00000066",
+            }
+        )
+
+    filters: list[dict[str, Any]] = []
+    if idx % 4 == 1:
+        filters.append({"type": "filmGrain", "amount": 0.05, "scale": 1.2})
+
+    return {
+        "id": f"poster_typography_{idx:03d}",
+        "family": "poster_typography",
+        "stage": "layout",
+        "pair_id": None,
+        "variant": "vivid_badge" if vivid_badge else "neutral_badge",
+        "canvas": {"width": size, "height": size, "background": bg},
+        "layers": [
+            _make_layer("card", (card_x, card_y, card_w, card_h), card_fill),
+            _make_layer("badge", (badge_x, badge_y, badge_w, badge_h), badge_fill),
+            {
+                "id": "title",
+                "type": "text",
+                "text": headline,
+                "x": title_x,
+                "y": title_y,
+                "w": title_w,
+                "h": title_h,
+                "font": "Arial",
+                "font_size": title_size,
+                "font_weight": "bold",
+                "fill": title_color,
+            },
+            {
+                "id": "meta",
+                "type": "text",
+                "text": meta_text,
+                "x": meta_x,
+                "y": meta_y,
+                "w": meta_w,
+                "h": meta_h,
+                "font": "Arial",
+                "font_size": meta_size,
+                "font_weight": "normal",
+                "fill": meta_color,
+            },
+        ],
+        "effects": effects,
+        "filters": filters,
+        "mountain": None,
+        "gt": {
+            "expected_first": "title",
+            "expected_order": ["title", "meta"],
+            "expected_driver": "L",
+            "expect_hijack": None,
+        },
+    }
+
+
 def build_regions_gt(spec: dict[str, Any]) -> list[dict[str, Any]]:
     """Build normalized per-region ground-truth annotations for a scene spec."""
     canvas = spec["canvas"]
@@ -590,6 +713,8 @@ def generate_specs(
         active_families = NOTAN_FAMILIES
     elif stage == "color":
         active_families = COLOR_FAMILIES
+    elif stage == "layout":
+        active_families = LAYOUT_FAMILIES
     else:
         active_families = FAMILIES
 
@@ -629,6 +754,9 @@ def generate_specs(
         specs.extend(_build_chroma_override_pair(rng, i, size, margin, gap))
     if override_n % 2 == 1:
         specs.append(_build_chroma_override_pair(rng, override_n // 2, size, margin, gap)[0])
+
+    for i in range(counts.get("poster_typography", 0)):
+        specs.append(_build_poster_typography(rng, i, size, margin))
 
     for spec in specs:
         spec.setdefault("stage", family_stage(spec["family"]))
@@ -804,7 +932,7 @@ def aggregate_results(records: list[dict[str, Any]]) -> dict[str, Any]:
             noise_pairs[rec["pair_id"]][rec["variant"]] = rec["eval"]["predicted_first"]
 
     family_summary: dict[str, dict[str, Any]] = {}
-    for fam in FAMILIES:
+    for fam in ALL_FAMILIES:
         items = by_family.get(fam, [])
         n = len(items)
         if n == 0:
@@ -869,7 +997,7 @@ def run_dataset(args: argparse.Namespace) -> int:
         for s in specs:
             by_fam[s["family"]] += 1
         print(f"Dry run wrote {len(specs)} specs (stage={args.stage}) to {specs_path}")
-        for fam in FAMILIES:
+        for fam in ALL_FAMILIES:
             if by_fam[fam] > 0:
                 print(f"  {fam:<18} {by_fam[fam]}")
         return 0
@@ -896,7 +1024,13 @@ def run_dataset(args: argparse.Namespace) -> int:
                 },
             )
             for layer in spec["layers"]:
-                client.call_tool("layer_add", layer)
+                if layer.get("type") == "text" or "text" in layer:
+                    text_args = {k: v for k, v in layer.items() if k != "type"}
+                    client.call_tool("text_add", text_args)
+                else:
+                    client.call_tool("layer_add", layer)
+            for eff in spec.get("effects", []):
+                client.call_tool("effect_add", eff)
             for flt in spec.get("filters", []):
                 client.call_tool("filter_add", flt)
 
@@ -967,7 +1101,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--stage",
         choices=STAGES,
         default="all",
-        help="Curriculum stage: all (8 families), notan (5 grayscale families), or color (3 color families)",
+        help="Curriculum stage: all (8 core families), notan (5 grayscale), color (3 color), or layout (poster typography)",
     )
     parser.add_argument("--dry-run", action="store_true", help="Generate specs.json without spawning ude")
     return parser

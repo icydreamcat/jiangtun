@@ -85,24 +85,61 @@ def _bbox_to_grid_bounds(bbox: list[float] | tuple[float, ...], grid: int) -> tu
     return x0, x1, y0, y1
 
 
-def rasterize_targets(record: dict[str, Any], grid: int = 32) -> dict[str, Any]:
-    """Rasterize ground-truth regions into 32x32 saliency, driver masks, and density proxy.
+def rasterize_targets(
+    record: dict[str, Any],
+    grid: int = 32,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Rasterize ground-truth regions or a human saliency heatmap into a 32x32 target.
+
+    If ``record["target_sal_path"]`` is present, the grayscale heatmap image is
+    loaded relative to ``base_dir`` (falling back to ``record["_base_dir"]`` or
+    ``Path(".")``), bilinear-resized to ``(grid, grid)``, clamped ``>= 0``, and
+    normalized to sum ``1.0`` (falling back to uniform if sum ``<= 1e-8``).
 
     Expected ``record["regions_gt"]`` items:
         ``{"id": str, "bbox": [x, y, w, h], "rank": int, "driver": "L"|"C"|"K"|"M"}``
     where ``bbox`` is normalized to ``[0, 1]``.
     """
     regions_gt: list[dict[str, Any]] = list(record.get("regions_gt") or [])
+    has_regions = bool(regions_gt)
     target_sal = np.zeros((grid, grid), dtype=np.float32)
     target_driver_mask = np.zeros((4, grid, grid), dtype=np.float32)
+    target_dens = np.zeros((2,), dtype=np.float32)
+
+    sal_rel = record.get("target_sal_path")
+    has_external_sal = bool(sal_rel)
+    if has_external_sal:
+        from PIL import Image
+
+        if base_dir is not None:
+            root = Path(base_dir)
+        elif record.get("_base_dir"):
+            root = Path(str(record["_base_dir"]))
+        else:
+            root = Path(".")
+        sal_path = root / str(sal_rel)
+        with Image.open(sal_path) as img:
+            gray = img.convert("L")
+            if gray.size != (grid, grid):
+                gray = gray.resize((grid, grid), Image.BILINEAR)
+            arr = np.asarray(gray, dtype=np.float32)
+        arr = np.maximum(arr, 0.0)
+        sal_sum = float(arr.sum())
+        if sal_sum > 1e-8:
+            target_sal = (arr / np.float32(sal_sum)).astype(np.float32)
+        else:
+            target_sal = np.full((grid, grid), 1.0 / float(grid * grid), dtype=np.float32)
 
     if not regions_gt:
-        uniform = np.full((grid, grid), 1.0 / float(grid * grid), dtype=np.float32)
+        if not has_external_sal:
+            target_sal = np.full((grid, grid), 1.0 / float(grid * grid), dtype=np.float32)
         return {
-            "target_sal": uniform,
+            "target_sal": target_sal,
             "target_driver_mask": target_driver_mask,
-            "target_dens": np.zeros((2,), dtype=np.float32),
+            "target_dens": target_dens,
             "regions_gt": regions_gt,
+            "has_regions": has_regions,
         }
 
     xs = (np.arange(grid, dtype=np.float32) + 0.5) / float(grid)
@@ -111,6 +148,7 @@ def rasterize_targets(record: dict[str, Any], grid: int = 32) -> dict[str, Any]:
 
     total_area = 0.0
     small_count = 0
+    region_sal_acc = np.zeros((grid, grid), dtype=np.float32)
     for region in regions_gt:
         bbox = region.get("bbox", [0.0, 0.0, 0.0, 0.0])
         bx, by, bw, bh = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
@@ -134,7 +172,7 @@ def rasterize_targets(record: dict[str, Any], grid: int = 32) -> dict[str, Any]:
 
         # Smooth rank-weighted mask strictly anchored inside the bbox.
         region_sal = inside * (0.35 + 0.65 * gauss) * np.float32(weight)
-        target_sal = np.maximum(target_sal, region_sal)
+        region_sal_acc = np.maximum(region_sal_acc, region_sal)
 
         driver = str(region.get("driver", ""))
         ch = DRIVER_TO_IDX.get(driver)
@@ -142,11 +180,12 @@ def rasterize_targets(record: dict[str, Any], grid: int = 32) -> dict[str, Any]:
             soft_occ = inside * (0.5 + 0.5 * gauss)
             target_driver_mask[ch] = np.maximum(target_driver_mask[ch], soft_occ)
 
-    sal_sum = float(target_sal.sum())
-    if sal_sum > 0.0:
-        target_sal = (target_sal / np.float32(sal_sum)).astype(np.float32)
-    else:
-        target_sal = np.full((grid, grid), 1.0 / float(grid * grid), dtype=np.float32)
+    if not has_external_sal:
+        sal_sum = float(region_sal_acc.sum())
+        if sal_sum > 0.0:
+            target_sal = (region_sal_acc / np.float32(sal_sum)).astype(np.float32)
+        else:
+            target_sal = np.full((grid, grid), 1.0 / float(grid * grid), dtype=np.float32)
 
     n_regions = len(regions_gt)
     info_density = float(np.clip(total_area, 0.0, 1.0))
@@ -158,6 +197,7 @@ def rasterize_targets(record: dict[str, Any], grid: int = 32) -> dict[str, Any]:
         "target_driver_mask": target_driver_mask,
         "target_dens": target_dens,
         "regions_gt": regions_gt,
+        "has_regions": has_regions,
     }
 
 
@@ -220,12 +260,32 @@ def pool_region_scores(
     return raw_items
 
 
+def _compute_sal_kl_cc(pred_sal: np.ndarray, target_sal: np.ndarray) -> tuple[float, float]:
+    """Compute KL divergence and Pearson CC between two 2D saliency maps."""
+    eps = 1e-8
+    p = np.maximum(_squeeze_sal(pred_sal).reshape(-1), 0.0).astype(np.float64)
+    q = np.maximum(_squeeze_sal(target_sal).reshape(-1), 0.0).astype(np.float64)
+    p_sum = float(p.sum())
+    q_sum = float(q.sum())
+    p = p / p_sum if p_sum > eps else np.full_like(p, 1.0 / float(p.size))
+    q = q / q_sum if q_sum > eps else np.full_like(q, 1.0 / float(q.size))
+
+    kl = float(np.sum(q * np.log((q + eps) / (p + eps))))
+
+    p_c = p - p.mean()
+    q_c = q - q.mean()
+    denom = float(np.linalg.norm(p_c) * np.linalg.norm(q_c))
+    cc = float(np.dot(p_c, q_c) / denom) if denom > eps else 0.0
+    return kl, cc
+
+
 def evaluate_predictions_batch(
     records: list[dict[str, Any]],
     sal_batch: np.ndarray,
     driver_batch: np.ndarray,
+    target_sal_batch: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Compute top-1, order, driver accuracy, noise consistency, and per-family stats."""
+    """Compute top-1, order, driver accuracy, noise consistency, KL/CC, and per-family stats."""
     sals = np.asarray(sal_batch, dtype=np.float32)
     if sals.ndim == 4 and sals.shape[1] == 1:
         sals = sals[:, 0, :, :]
@@ -236,15 +296,28 @@ def evaluate_predictions_batch(
             f"Batch size mismatch: records={len(records)}, sal={sals.shape[0]}, driver={drvs.shape[0]}"
         )
 
+    targets: np.ndarray | None = None
+    if target_sal_batch is not None:
+        targets = np.asarray(target_sal_batch, dtype=np.float32)
+        if targets.ndim == 4 and targets.shape[1] == 1:
+            targets = targets[:, 0, :, :]
+        if targets.shape[0] != len(records):
+            raise ValueError(
+                f"Batch size mismatch for target_sal_batch: records={len(records)}, targets={targets.shape[0]}"
+            )
+
     total = len(records)
+    region_count = 0
     top1_hits = 0
     order_hits = 0
     driver_hits = 0
     driver_total = 0
+    kl_sum = 0.0
+    cc_sum = 0.0
 
     by_id: dict[str, dict[str, Any]] = {}
     family_stats: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"count": 0, "top1": 0, "order": 0, "driver_hits": 0, "driver_total": 0}
+        lambda: {"count": 0, "region_count": 0, "top1": 0, "order": 0, "driver_hits": 0, "driver_total": 0}
     )
 
     for idx, rec in enumerate(records):
@@ -258,30 +331,53 @@ def evaluate_predictions_batch(
 
         pred_ids = [p["id"] for p in preds]
         exp_ids = [str(e["id"]) for e in expected]
-        t1 = int(bool(pred_ids and exp_ids and pred_ids[0] == exp_ids[0]))
-        ord_ok = int(pred_ids == exp_ids)
+        gt = rec.get("gt") or {}
+        exp_order = [str(eid) for eid in (gt.get("expected_order") or [])]
 
-        pred_by_id = {p["id"]: p for p in preds}
+        t1 = 0
+        ord_ok = 0
         rec_drv_hits = 0
         rec_drv_total = 0
-        for e in expected:
-            exp_drv = e.get("driver")
-            if exp_drv in DRIVER_TO_IDX:
-                rec_drv_total += 1
-                if pred_by_id.get(str(e["id"]), {}).get("driver") == exp_drv:
-                    rec_drv_hits += 1
+        has_regions = bool(regions_gt)
 
-        top1_hits += t1
-        order_hits += ord_ok
-        driver_hits += rec_drv_hits
-        driver_total += rec_drv_total
+        if has_regions:
+            region_count += 1
+            t1 = int(bool(pred_ids and exp_ids and pred_ids[0] == exp_ids[0]))
+            if exp_order:
+                if pred_ids[: len(exp_order)] == exp_order:
+                    ord_ok = 1
+                else:
+                    positions = [pred_ids.index(eid) for eid in exp_order if eid in pred_ids]
+                    ord_ok = int(len(positions) == len(exp_order) and positions == sorted(positions))
+            else:
+                ord_ok = int(pred_ids == exp_ids)
+
+            pred_by_id = {p["id"]: p for p in preds}
+            for e in expected:
+                exp_drv = e.get("driver")
+                if exp_drv in DRIVER_TO_IDX:
+                    rec_drv_total += 1
+                    if pred_by_id.get(str(e["id"]), {}).get("driver") == exp_drv:
+                        rec_drv_hits += 1
+
+            top1_hits += t1
+            order_hits += ord_ok
+            driver_hits += rec_drv_hits
+            driver_total += rec_drv_total
+
+        if targets is not None:
+            kl_i, cc_i = _compute_sal_kl_cc(sals[idx], targets[idx])
+            kl_sum += kl_i
+            cc_sum += cc_i
 
         fs = family_stats[family]
         fs["count"] += 1
-        fs["top1"] += t1
-        fs["order"] += ord_ok
-        fs["driver_hits"] += rec_drv_hits
-        fs["driver_total"] += rec_drv_total
+        if has_regions:
+            fs["region_count"] += 1
+            fs["top1"] += t1
+            fs["order"] += ord_ok
+            fs["driver_hits"] += rec_drv_hits
+            fs["driver_total"] += rec_drv_total
 
         rec_key = str(rec.get("id", idx))
         by_id[rec_key] = {"pred_ids": pred_ids, "family": family}
@@ -305,22 +401,27 @@ def evaluate_predictions_batch(
     per_family = {
         fam: {
             "count": st["count"],
-            "top1_acc": st["top1"] / st["count"] if st["count"] else 0.0,
-            "order_acc": st["order"] / st["count"] if st["count"] else 0.0,
+            "top1_acc": st["top1"] / st["region_count"] if st["region_count"] else 0.0,
+            "order_acc": st["order"] / st["region_count"] if st["region_count"] else 0.0,
             "driver_acc": st["driver_hits"] / st["driver_total"] if st["driver_total"] else 0.0,
         }
         for fam, st in sorted(family_stats.items())
     }
 
-    return {
+    result: dict[str, Any] = {
         "count": total,
-        "top1_acc": top1_hits / total if total else 0.0,
-        "order_acc": order_hits / total if total else 0.0,
+        "region_count": region_count,
+        "top1_acc": top1_hits / region_count if region_count else 0.0,
+        "order_acc": order_hits / region_count if region_count else 0.0,
         "driver_acc": driver_hits / driver_total if driver_total else 0.0,
         "noise_consistency": noise_consistent / noise_pair_count if noise_pair_count else 0.0,
         "noise_pair_count": noise_pair_count,
         "per_family": per_family,
     }
+    if targets is not None:
+        result["mean_kl"] = kl_sum / total if total else 0.0
+        result["mean_cc"] = cc_sum / total if total else 0.0
+    return result
 
 
 def _load_rgb_tensor_np(image_path: Path, size: int = 256) -> np.ndarray:
@@ -351,11 +452,14 @@ def evaluate_onnx(
     if not records:
         return {
             "count": 0,
+            "region_count": 0,
             "top1_acc": 0.0,
             "order_acc": 0.0,
             "driver_acc": 0.0,
             "noise_consistency": 0.0,
             "noise_pair_count": 0,
+            "mean_kl": 0.0,
+            "mean_cc": 0.0,
             "per_family": {},
             "avg_cpu_ms": 0.0,
             "onnx_path": str(onnx_path),
@@ -369,10 +473,12 @@ def evaluate_onnx(
 
     sal_list: list[np.ndarray] = []
     drv_list: list[np.ndarray] = []
+    tgt_sal_list: list[np.ndarray] = []
     timings_ms: list[float] = []
 
     for rec in records:
-        img_path = root / str(rec["image_path"])
+        rec_root = Path(str(rec["_base_dir"])) if rec.get("_base_dir") else root
+        img_path = rec_root / str(rec["image_path"])
         rgb = _load_rgb_tensor_np(img_path, size=256)
         feed: dict[str, np.ndarray] = {input_name: rgb}
         if motion_name is not None:
@@ -388,15 +494,15 @@ def evaluate_onnx(
 
         sal_2d = _squeeze_sal(sal[0] if sal.ndim == 4 else sal)
         drv_3d = drv[0] if drv.ndim == 4 else drv
-        if sal_2d.shape != (grid, grid):
-            # Pooling handles arbitrary grid sizes cleanly; keep native resolution.
-            pass
+        tgt = rasterize_targets(rec, grid=sal_2d.shape[0], base_dir=rec_root)
         sal_list.append(sal_2d)
         drv_list.append(np.asarray(drv_3d, dtype=np.float32))
+        tgt_sal_list.append(tgt["target_sal"])
 
     sal_batch = np.stack(sal_list, axis=0)
     drv_batch = np.stack(drv_list, axis=0)
-    metrics = evaluate_predictions_batch(records, sal_batch, drv_batch)
+    tgt_sal_batch = np.stack(tgt_sal_list, axis=0)
+    metrics = evaluate_predictions_batch(records, sal_batch, drv_batch, target_sal_batch=tgt_sal_batch)
     metrics["avg_cpu_ms"] = float(sum(timings_ms) / len(timings_ms)) if timings_ms else 0.0
     metrics["onnx_path"] = str(onnx_path)
     return metrics
@@ -649,11 +755,20 @@ def noise_invariance_kl_loss(p_sal_clean: Any, p_sal_noisy: Any) -> Any:
 
 
 def driver_disentanglement_loss(driver_maps: Any, target_driver_mask: Any) -> Any:
-    """Normalized L1 + BCE-like occupancy alignment across L/C/K/M channels."""
-    _torch, _nn, F = _require_torch()
+    """Inverse-frequency normalized Smooth-L1 alignment across L/C/K/M channels."""
+    torch, _nn, F = _require_torch()
     eps = 1e-6
     pred = driver_maps / (driver_maps.amax(dim=(-2, -1), keepdim=True) + eps)
-    return F.smooth_l1_loss(pred, target_driver_mask)
+    elem_loss = F.smooth_l1_loss(pred, target_driver_mask, reduction="none")
+    pos_freq = (target_driver_mask > 0.05).float().mean(dim=(0, 2, 3))
+    inv_weight = torch.where(
+        pos_freq > 0.0,
+        1.0 / (pos_freq + 1e-3),
+        torch.ones_like(pos_freq),
+    )
+    inv_weight = inv_weight / inv_weight.mean().clamp(min=eps)
+    ch_loss = elem_loss.mean(dim=(0, 2, 3))
+    return (ch_loss * inv_weight).mean()
 
 
 # ---------------------------------------------------------------------------
@@ -689,9 +804,10 @@ def _load_batch_tensors(
     t_dens = []
     regions_batch = []
     for rec in records:
-        img_path = base_dir / str(rec["image_path"])
+        root = Path(str(rec["_base_dir"])) if rec.get("_base_dir") else base_dir
+        img_path = root / str(rec["image_path"])
         rgbs.append(_load_rgb_tensor_np(img_path, size=256)[0])
-        tgt = rasterize_targets(rec, grid=grid)
+        tgt = rasterize_targets(rec, grid=grid, base_dir=root)
         t_sals.append(tgt["target_sal"])
         t_drvs.append(tgt["target_driver_mask"])
         t_dens.append(tgt["target_dens"])
@@ -715,19 +831,27 @@ def _eval_model(
     model.eval()
     sal_chunks: list[np.ndarray] = []
     drv_chunks: list[np.ndarray] = []
+    tgt_sal_chunks: list[np.ndarray] = []
     with torch.no_grad():
         for start in range(0, len(val_records), batch_size):
             batch = val_records[start : start + batch_size]
-            rgb_t, _, _, _, _ = _load_batch_tensors(batch, base_dir, torch, device)
+            rgb_t, sal_t, _, _, _ = _load_batch_tensors(batch, base_dir, torch, device)
             out = model(rgb_t)
             sal_chunks.append(out["sal_probs"].detach().cpu().numpy())
             drv_chunks.append(out["driver_maps"].detach().cpu().numpy())
+            tgt_sal_chunks.append(sal_t.detach().cpu().numpy())
     if not sal_chunks:
-        return evaluate_predictions_batch([], np.zeros((0, 32, 32)), np.zeros((0, 4, 32, 32)))
+        return evaluate_predictions_batch(
+            [],
+            np.zeros((0, 32, 32), dtype=np.float32),
+            np.zeros((0, 4, 32, 32), dtype=np.float32),
+            target_sal_batch=np.zeros((0, 32, 32), dtype=np.float32),
+        )
     return evaluate_predictions_batch(
         val_records,
         np.concatenate(sal_chunks, axis=0),
         np.concatenate(drv_chunks, axis=0),
+        target_sal_batch=np.concatenate(tgt_sal_chunks, axis=0),
     )
 
 
@@ -762,6 +886,7 @@ def _export_and_quantize_onnx(
             "dens_pred": {0: "batch"},
         },
         opset_version=17,
+        dynamo=False,
     )
 
     if quantize_int8:
@@ -799,6 +924,14 @@ def _train_cli(args: argparse.Namespace) -> None:
 
     train_root = train_jsonl.parent
     val_root = val_jsonl.parent
+    for rec in train_records:
+        rec.setdefault("_base_dir", str(train_root))
+    for rec in val_records:
+        rec.setdefault("_base_dir", str(val_root))
+    if args.replay_jsonl:
+        replay_root = Path(args.replay_jsonl).parent
+        for rec in replay_records:
+            rec.setdefault("_base_dir", str(replay_root))
 
     model = build_model().to(device)
     if args.resume:
@@ -810,7 +943,7 @@ def _train_cli(args: argparse.Namespace) -> None:
             param.requires_grad = True
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     rng = random.Random(args.seed)
 
     best_score = -1.0
@@ -819,7 +952,7 @@ def _train_cli(args: argparse.Namespace) -> None:
 
     for epoch in range(1, args.epochs + 1):
         model.train()
-        if args.stage == "color" and replay_records:
+        if args.stage in ("color", "real") and replay_records:
             epoch_records = _mix_replay_records(train_records, replay_records, args.replay_ratio, rng)
         else:
             epoch_records = list(train_records)
@@ -837,15 +970,27 @@ def _train_cli(args: argparse.Namespace) -> None:
         for start in range(0, len(epoch_records), args.batch_size):
             batch = epoch_records[start : start + args.batch_size]
             rgb_t, sal_t, drv_t, dens_t, regions_b = _load_batch_tensors(batch, train_root, torch, device)
+            region_indices = [i for i, regs in enumerate(regions_b) if regs]
 
             optimizer.zero_grad(set_to_none=True)
-            with torch.cuda.amp.autocast(enabled=use_amp):
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 out = model(rgb_t)
                 loss_sal = kl_cc_loss(out["sal_logits"], sal_t)
-                loss_rank = pairwise_region_ranking_loss(out["sal_probs"], regions_b, margin=0.05)
-                loss_drv = driver_disentanglement_loss(out["driver_maps"], drv_t)
-                loss_dens = F.mse_loss(out["dens_pred"], dens_t)
-                loss = loss_sal + 0.5 * loss_rank + 0.5 * loss_drv + 0.2 * loss_dens
+                if region_indices:
+                    reg_idx_t = torch.tensor(region_indices, device=device, dtype=torch.long)
+                    reg_sal_probs = out["sal_probs"].index_select(0, reg_idx_t)
+                    reg_drv_maps = out["driver_maps"].index_select(0, reg_idx_t)
+                    reg_drv_t = drv_t.index_select(0, reg_idx_t)
+                    reg_dens_pred = out["dens_pred"].index_select(0, reg_idx_t)
+                    reg_dens_t = dens_t.index_select(0, reg_idx_t)
+                    reg_list = [regions_b[i] for i in region_indices]
+
+                    loss_rank = pairwise_region_ranking_loss(reg_sal_probs, reg_list, margin=0.05)
+                    loss_drv = driver_disentanglement_loss(reg_drv_maps, reg_drv_t)
+                    loss_dens = F.mse_loss(reg_dens_pred, reg_dens_t)
+                    loss = loss_sal + 0.5 * loss_rank + 0.5 * loss_drv + 0.2 * loss_dens
+                else:
+                    loss = loss_sal
 
                 if noise_pairs:
                     pair = noise_pairs[steps % len(noise_pairs)]
@@ -863,12 +1008,15 @@ def _train_cli(args: argparse.Namespace) -> None:
             steps += 1
 
         val_metrics = _eval_model(model, val_records, val_root, args.batch_size, torch, device)
-        score = (
-            0.40 * val_metrics["top1_acc"]
-            + 0.30 * val_metrics["order_acc"]
-            + 0.20 * val_metrics["driver_acc"]
-            + 0.10 * val_metrics["noise_consistency"]
-        )
+        if args.stage == "real" and val_metrics.get("region_count", 0) == 0:
+            score = float(val_metrics.get("mean_cc", 0.0)) - 0.1 * float(val_metrics.get("mean_kl", 0.0))
+        else:
+            score = (
+                0.40 * val_metrics["top1_acc"]
+                + 0.30 * val_metrics["order_acc"]
+                + 0.20 * val_metrics["driver_acc"]
+                + 0.10 * val_metrics["noise_consistency"]
+            )
         record = {
             "epoch": epoch,
             "train_loss": epoch_loss / max(1, steps),
@@ -879,7 +1027,8 @@ def _train_cli(args: argparse.Namespace) -> None:
         print(
             f"[epoch {epoch:03d}/{args.epochs:03d}] loss={record['train_loss']:.4f} "
             f"top1={val_metrics['top1_acc']:.3f} order={val_metrics['order_acc']:.3f} "
-            f"driver={val_metrics['driver_acc']:.3f} noise={val_metrics['noise_consistency']:.3f}"
+            f"driver={val_metrics['driver_acc']:.3f} noise={val_metrics['noise_consistency']:.3f} "
+            f"kl={val_metrics.get('mean_kl', 0.0):.4f} cc={val_metrics.get('mean_cc', 0.0):.3f}"
         )
         if score >= best_score:
             best_score = score
@@ -903,7 +1052,7 @@ def _train_cli(args: argparse.Namespace) -> None:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Jiangtun-Net trainer and ONNX evaluator")
-    parser.add_argument("--stage", choices=("notan", "color"), default="notan")
+    parser.add_argument("--stage", choices=("notan", "color", "real"), default="notan")
     parser.add_argument("--train-jsonl", type=str, default=None)
     parser.add_argument("--replay-jsonl", type=str, default=None)
     parser.add_argument("--replay-ratio", type=float, default=0.25)

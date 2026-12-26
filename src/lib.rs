@@ -9,6 +9,11 @@ use serde_json::{Value, json};
 
 /// Current canonical schema version for [`PerceptionSnapshot`].
 pub const PERCEPTION_SCHEMA_VERSION: u32 = 1;
+
+#[cfg(feature = "onnx")]
+pub mod onnx;
+#[cfg(feature = "onnx")]
+pub use onnx::OnnxPerceptionBackend;
 const MAX_WORKING_SIDE: usize = 128;
 const MAX_SNAPSHOT_HISTORY: usize = 16;
 const MAX_SCANPATH_LEN: usize = 8;
@@ -350,12 +355,12 @@ pub trait PerceptionPort: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ClassicalPerceptionBackend;
 
-struct WorkingGrid {
-    w: usize,
-    h: usize,
-    r: Vec<f32>,
-    g: Vec<f32>,
-    b: Vec<f32>,
+pub(crate) struct WorkingGrid {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) r: Vec<f32>,
+    pub(crate) g: Vec<f32>,
+    pub(crate) b: Vec<f32>,
     lum: Vec<f32>,
     rg: Vec<f32>,
     by: Vec<f32>,
@@ -373,7 +378,7 @@ struct SaliencyMaps {
 }
 
 impl WorkingGrid {
-    fn from_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Self> {
+    pub(crate) fn from_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Self> {
         if width == 0 || height == 0 {
             return Err(PerceptionError(
                 "perception input frame must have non-zero width and height".to_string(),
@@ -680,7 +685,7 @@ fn orientation_from_tensor(sum_jxx: f32, sum_jyy: f32, sum_jxy: f32) -> &'static
     }
 }
 
-fn clipped_norm_bbox(layer: &LayerBox, canvas_w: f32, canvas_h: f32) -> Option<[f32; 4]> {
+pub(crate) fn clipped_norm_bbox(layer: &LayerBox, canvas_w: f32, canvas_h: f32) -> Option<[f32; 4]> {
     if canvas_w <= 0.0 || canvas_h <= 0.0 || layer.w <= 0.0 || layer.h <= 0.0 {
         return None;
     }
@@ -696,7 +701,7 @@ fn clipped_norm_bbox(layer: &LayerBox, canvas_w: f32, canvas_h: f32) -> Option<[
     Some([x0, y0, nw, nh])
 }
 
-fn grid_bounds(bbox: [f32; 4], gw: usize, gh: usize) -> (usize, usize, usize, usize) {
+pub(crate) fn grid_bounds(bbox: [f32; 4], gw: usize, gh: usize) -> (usize, usize, usize, usize) {
     let x0 = ((bbox[0] * gw as f32).floor() as usize).min(gw.saturating_sub(1));
     let y0 = ((bbox[1] * gh as f32).floor() as usize).min(gh.saturating_sub(1));
     let x1 = (((bbox[0] + bbox[2]) * gw as f32).ceil() as usize).clamp(x0 + 1, gw);
@@ -704,7 +709,7 @@ fn grid_bounds(bbox: [f32; 4], gw: usize, gh: usize) -> (usize, usize, usize, us
     (x0, y0, x1, y1)
 }
 
-fn pct_u8(v: f32) -> u8 {
+pub(crate) fn pct_u8(v: f32) -> u8 {
     (v * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
@@ -798,7 +803,7 @@ fn color_matches_hex(a: &str, b: &str) -> bool {
     }
 }
 
-fn is_full_canvas_background_layer(
+pub(crate) fn is_full_canvas_background_layer(
     layer: &LayerBox,
     canvas_w: f32,
     canvas_h: f32,
@@ -875,7 +880,7 @@ fn bboxes_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < bx1 && ax1 > b[0] && a[1] < by1 && ay1 > b[1]
 }
 
-fn build_scanpath_and_transitions(
+pub(crate) fn build_scanpath_and_transitions(
     regions: &[RegionObservation],
 ) -> (Vec<String>, Vec<ScanpathTransition>) {
     if regions.is_empty() {
@@ -1050,7 +1055,7 @@ pub fn compute_mountain_alignment(
     }
 }
 
-fn compute_color_feeling(
+pub(crate) fn compute_color_feeling(
     grid: &WorkingGrid,
     bg_hex: &str,
     regions: &[RegionObservation],
@@ -1141,7 +1146,7 @@ fn compute_color_feeling(
     }
 }
 
-fn compute_hierarchy_feeling(
+pub(crate) fn compute_hierarchy_feeling(
     regions: &[RegionObservation],
     scanpath: &[String],
 ) -> HierarchyFeeling {
@@ -1208,33 +1213,26 @@ fn compute_hierarchy_feeling(
     }
 }
 
-fn compute_density_metrics(
-    grid: &WorkingGrid,
-    maps: &SaliencyMaps,
-    regions: &[RegionObservation],
-) -> (u8, u8, Vec<String>, Vec<String>) {
-    let n = (grid.w * grid.h).max(1) as f32;
-    let sum_energy: f32 = maps.energy.iter().sum();
-    let high_energy = maps.energy.iter().filter(|&&e| e >= 0.35).count() as f32;
-    let info_density_pct = pct_u8(sum_energy / n);
-    let clutter_pct = pct_u8(high_energy / n);
-
+pub(crate) fn crowded_regions_from_regions(regions: &[RegionObservation]) -> Vec<String> {
     let mut crowded_regions: Vec<String> = regions
         .iter()
         .filter(|r| r.density >= 0.45)
         .map(|r| r.id.clone())
         .collect();
     crowded_regions.sort();
+    crowded_regions
+}
 
+pub(crate) fn quiet_zones_from_map(sal: &[f32], gw: usize, gh: usize) -> Vec<String> {
     const ZONES: [&str; 9] = ["TL", "TC", "TR", "ML", "MC", "MR", "BL", "BC", "BR"];
     let mut zone_sums = [0.0f32; 9];
     let mut zone_counts = [0usize; 9];
-    for y in 0..grid.h {
-        let row = (y * 3 / grid.h.max(1)).min(2);
-        for x in 0..grid.w {
-            let col = (x * 3 / grid.w.max(1)).min(2);
+    for y in 0..gh {
+        let row = (y * 3 / gh.max(1)).min(2);
+        for x in 0..gw {
+            let col = (x * 3 / gw.max(1)).min(2);
             let zi = row * 3 + col;
-            zone_sums[zi] += maps.sal[y * grid.w + x];
+            zone_sums[zi] += sal[y * gw + x];
             zone_counts[zi] += 1;
         }
     }
@@ -1253,16 +1251,30 @@ fn compute_density_metrics(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    let quiet_zones = zone_energy
+    zone_energy
         .into_iter()
         .take(3)
         .map(|(i, _)| ZONES[i].to_string())
-        .collect();
+        .collect()
+}
+
+fn compute_density_metrics(
+    grid: &WorkingGrid,
+    maps: &SaliencyMaps,
+    regions: &[RegionObservation],
+) -> (u8, u8, Vec<String>, Vec<String>) {
+    let n = (grid.w * grid.h).max(1) as f32;
+    let sum_energy: f32 = maps.energy.iter().sum();
+    let high_energy = maps.energy.iter().filter(|&&e| e >= 0.35).count() as f32;
+    let info_density_pct = pct_u8(sum_energy / n);
+    let clutter_pct = pct_u8(high_energy / n);
+    let crowded_regions = crowded_regions_from_regions(regions);
+    let quiet_zones = quiet_zones_from_map(&maps.sal, grid.w, grid.h);
 
     (info_density_pct, clutter_pct, crowded_regions, quiet_zones)
 }
 
-fn make_region(
+pub(crate) fn make_region(
     id: String,
     kind: &str,
     bbox: [f32; 4],

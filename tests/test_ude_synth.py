@@ -10,6 +10,7 @@ sys.path.insert(0, str(ADAPTERS_DIR))
 from ude_synth import (  # noqa: E402
     COLOR_FAMILIES,
     FAMILIES,
+    LAYOUT_FAMILIES,
     NOTAN_FAMILIES,
     aggregate_results,
     build_regions_gt,
@@ -193,6 +194,45 @@ class GenerateSpecsTests(unittest.TestCase):
                 self.assertGreaterEqual(reg["rank"], 0, spec["id"])
                 if reg["id"].startswith("clutter_"):
                     self.assertEqual(reg["driver"], "K", spec["id"])
+
+    def test_layout_stage_poster_typography(self) -> None:
+        specs = generate_specs(count=12, seed=42, size=256, stage="layout")
+        self.assertEqual(len(specs), 12)
+        self.assertEqual({s["family"] for s in specs}, set(LAYOUT_FAMILIES))
+        self.assertEqual({s["stage"] for s in specs}, {"layout"})
+
+        variants = {s["variant"] for s in specs}
+        self.assertEqual(variants, {"neutral_badge", "vivid_badge"})
+
+        for spec in specs:
+            self.assertEqual(spec["gt"]["expected_first"], "title", spec["id"])
+            self.assertEqual(spec["gt"]["expected_order"], ["title", "meta"], spec["id"])
+            self.assertEqual(spec["gt"]["expected_driver"], "L", spec["id"])
+
+            by_id = {l["id"]: l for l in spec["layers"]}
+            self.assertEqual(set(by_id.keys()), {"card", "badge", "title", "meta"}, spec["id"])
+
+            for tid in ("title", "meta"):
+                layer = by_id[tid]
+                self.assertEqual(layer.get("type"), "text", spec["id"])
+                self.assertTrue(str(layer.get("text", "")).strip(), spec["id"])
+                self.assertEqual(layer.get("font"), "Arial", spec["id"])
+                self.assertGreater(layer["font_size"], 0, spec["id"])
+                self.assertTrue(str(layer.get("fill", "")).startswith("#"), spec["id"])
+
+            self.assertGreater(by_id["title"]["font_size"], by_id["meta"]["font_size"], spec["id"])
+
+            regions = spec["regions_gt"]
+            self.assertEqual(regions, build_regions_gt(spec), spec["id"])
+            self.assertEqual(len(regions), 4, spec["id"])
+            for reg in regions:
+                bx, by, bw, bh = reg["bbox"]
+                self.assertGreaterEqual(bx, 0.0, spec["id"])
+                self.assertGreaterEqual(by, 0.0, spec["id"])
+                self.assertGreater(bw, 0.0, spec["id"])
+                self.assertGreater(bh, 0.0, spec["id"])
+                self.assertLessEqual(bx + bw, 1.0, spec["id"])
+                self.assertLessEqual(by + bh, 1.0, spec["id"])
 
 
 class EvaluatePredictionTests(unittest.TestCase):
