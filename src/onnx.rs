@@ -741,8 +741,8 @@ fn region_edge_clutter_density(grid: &WorkingGrid, bbox: [f32; 4]) -> f32 {
         for x in x0..x1 {
             let xm = x.saturating_sub(1);
             let xp = (x + 1).min(grid.w - 1);
-            let gx = (grid.luma[y * grid.w + xp] - grid.luma[y * grid.w + xm]).abs();
-            let gy = (grid.luma[yp * grid.w + x] - grid.luma[ym * grid.w + x]).abs();
+            let gx = (grid.lum[y * grid.w + xp] - grid.lum[y * grid.w + xm]).abs();
+            let gy = (grid.lum[yp * grid.w + x] - grid.lum[ym * grid.w + x]).abs();
             let g = (gx * gx + gy * gy).sqrt();
             sum_grad += g;
             if g > 0.22 {
