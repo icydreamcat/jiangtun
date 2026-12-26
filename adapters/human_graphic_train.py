@@ -149,6 +149,31 @@ def _eval_foundation(model: Any, ds_path: Path, torch: Any, device: Any) -> dict
     return {"n": n, "top1": round(top1_ok / denom, 3), "order": round(order_ok / denom, 3), "driver": round(driver_ok / denom, 3)}
 
 
+def _eval_human_torch(model: Any, records: list[dict[str, Any]], root: Path, torch: Any, device: Any) -> dict[str, float]:
+    items: list[dict[str, float]] = []
+    model.eval()
+    with torch.no_grad():
+        for rec in records:
+            with Image.open(root / rec["image_path"]) as im:
+                arr = np.asarray(im.convert("RGB").resize((256, 256), Image.BILINEAR), dtype=np.float32) / 255.0
+            inp = torch.from_numpy(np.transpose(arr, (2, 0, 1))[np.newaxis]).to(device)
+            sal_out = model(inp)["sal_probs"][0].detach().cpu().numpy()
+            if sal_out.ndim == 3:
+                sal_out = sal_out[0]
+            with Image.open(root / rec["target_sal_path"]) as sim:
+                gt_arr = np.asarray(sim.convert("L").resize((32, 32), Image.BILINEAR), dtype=np.float32) / 255.0
+            items.append(compute_saliency_metrics(sal_out, gt_arr))
+    if not items:
+        return {"n": 0, "cc": 0.0, "kl": 0.0, "sim": 0.0, "top_hit": 0.0}
+    return {
+        "n": len(items),
+        "cc": round(statistics.mean(m["cc"] for m in items), 4),
+        "kl": round(statistics.mean(m["kl"] for m in items), 4),
+        "sim": round(statistics.mean(m["sim"] for m in items), 4),
+        "top_hit": round(statistics.mean(m["top_hit"] for m in items), 4),
+    }
+
+
 def run_human_training(args: argparse.Namespace) -> dict[str, Any]:
     import torch
     import torch.nn.functional as F
@@ -163,7 +188,9 @@ def run_human_training(args: argparse.Namespace) -> dict[str, Any]:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     best_path = out_dir / "best.pt"
+    latest_path = out_dir / "latest.pt"
     onnx_path = out_dir / str(args.onnx_name)
+    driver_w = float(getattr(args, "driver_replay_weight", 0.85))
 
     model = jt_train.build_model().to(device)
     if args.resume and Path(args.resume).is_file():
@@ -189,118 +216,197 @@ def run_human_training(args: argparse.Namespace) -> dict[str, Any]:
     batch_size = max(1, int(args.batch_size))
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=1e-4)
     total_steps_est = chunks * epochs_per_chunk * max(1, (int(args.imp1k_per_chunk) + int(args.ueyes_per_chunk) + batch_size - 1) // batch_size)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps_est, eta_min=float(args.lr) * 0.15)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps_est, eta_min=float(args.lr) * 0.12)
 
     imp_src = Imp1kStreamSource()
     uey_src = UEyesStreamSource(split="Train", window="3s")
+    uey_val_src = UEyesStreamSource(split="Test", window="3s")
     history: list[dict[str, Any]] = []
+    best_val_cc = -1e9
     best_loss = float("inf")
     total_samples = 0
+    val_enabled = int(getattr(args, "val_imp1k_count", 0)) > 0 or int(getattr(args, "val_ueyes_count", 0)) > 0
 
     try:
-        for ci in range(chunks):
-            with tempfile.TemporaryDirectory(prefix=f"jiangtun_v6_c{ci}_") as tmp:
-                td = Path(tmp)
-                imp_off = int(args.imp1k_offset) + ci * int(args.imp1k_per_chunk)
-                uey_off = int(args.ueyes_offset) + ci * int(args.ueyes_per_chunk)
+        with tempfile.TemporaryDirectory(prefix="jiangtun_human_val_") as val_tmp:
+            val_dir = Path(val_tmp)
+            val_pool: list[dict[str, Any]] = []
+            if val_enabled:
+                if int(args.val_imp1k_count) > 0:
+                    for attempt in (1, 2, 3):
+                        try:
+                            vi_raw = imp_src.fetch_chunk(int(args.val_imp1k_offset), int(args.val_imp1k_count), val_dir)
+                            vi_clean, _ = audit_chunk(vi_raw, val_dir)
+                            val_pool.extend(vi_clean)
+                            break
+                        except Exception as exc:
+                            print(f"[human_train] val imp1k attempt {attempt} failed: {exc}", flush=True)
+                if int(args.val_ueyes_count) > 0:
+                    for attempt in (1, 2, 3):
+                        try:
+                            vu_raw = uey_val_src.fetch_chunk(int(args.val_ueyes_offset), int(args.val_ueyes_count), val_dir)
+                            vu_clean, _ = audit_chunk(vu_raw, val_dir)
+                            val_pool.extend(vu_clean)
+                            break
+                        except Exception as exc:
+                            print(f"[human_train] val ueyes attempt {attempt} failed: {exc}", flush=True)
+                print(f"[human_train] Loaded {len(val_pool)} in-run real human val samples", flush=True)
 
-                imp_clean: list[dict[str, Any]] = []
-                uey_clean: list[dict[str, Any]] = []
-                if int(args.imp1k_per_chunk) > 0:
-                    imp_raw = imp_src.fetch_chunk(imp_off, int(args.imp1k_per_chunk), td)
-                    imp_clean, imp_rep = audit_chunk(imp_raw, td)
-                else:
-                    imp_rep = {"total": 0, "kept": 0}
-                if int(args.ueyes_per_chunk) > 0:
-                    uey_raw = uey_src.fetch_chunk(uey_off, int(args.ueyes_per_chunk), td)
-                    uey_clean, uey_rep = audit_chunk(uey_raw, td)
-                else:
-                    uey_rep = {"total": 0, "kept": 0}
+            for ci in range(chunks):
+                with tempfile.TemporaryDirectory(prefix=f"jiangtun_v7_c{ci}_") as tmp:
+                    td = Path(tmp)
+                    imp_off = int(args.imp1k_offset) + ci * int(args.imp1k_per_chunk)
+                    uey_off = int(args.ueyes_offset) + ci * int(args.ueyes_per_chunk)
 
-                pool = imp_clean + uey_clean
-                total_samples += len(pool)
-                print(
-                    f"\n[v6_human chunk {ci + 1}/{chunks}] streamed Imp1k={len(imp_clean)}/{imp_rep['total']} "
-                    f"UEyes={len(uey_clean)}/{uey_rep['total']} (total_kept={len(pool)})",
-                    flush=True,
-                )
-                if not pool:
-                    continue
+                    imp_clean: list[dict[str, Any]] = []
+                    uey_clean: list[dict[str, Any]] = []
+                    if int(args.imp1k_per_chunk) > 0:
+                        try:
+                            imp_raw = imp_src.fetch_chunk(imp_off, int(args.imp1k_per_chunk), td)
+                            imp_clean, imp_rep = audit_chunk(imp_raw, td)
+                        except Exception as exc:
+                            print(f"[chunk {ci + 1}] imp1k fetch error: {exc}", flush=True)
+                            imp_rep = {"total": 0, "kept": 0}
+                    else:
+                        imp_rep = {"total": 0, "kept": 0}
+                    if int(args.ueyes_per_chunk) > 0:
+                        try:
+                            uey_raw = uey_src.fetch_chunk(uey_off, int(args.ueyes_per_chunk), td)
+                            uey_clean, uey_rep = audit_chunk(uey_raw, td)
+                        except Exception as exc:
+                            print(f"[chunk {ci + 1}] ueyes fetch error: {exc}", flush=True)
+                            uey_rep = {"total": 0, "kept": 0}
 
-                chunk_losses: list[float] = []
-                for ep in range(1, epochs_per_chunk + 1):
-                    rng.shuffle(pool)
-                    model.train()
-                    ep_losses: list[float] = []
-                    for start in range(0, len(pool), batch_size):
-                        batch = pool[start : start + batch_size]
-                        rgb_t, sal_t, _drv, _dens, _regs = jt_train._load_batch_tensors(batch, td, torch, device)
-                        optimizer.zero_grad(set_to_none=True)
-                        out = model(rgb_t)
+                    pool = imp_clean + uey_clean
+                    total_samples += len(pool)
+                    print(
+                        f"\n[chunk {ci + 1}/{chunks}] streamed Imp1k={len(imp_clean)}/{imp_rep['total']} "
+                        f"UEyes={len(uey_clean)}/{uey_rep['total']} (total_kept={len(pool)}, cum={total_samples})",
+                        flush=True,
+                    )
+                    if not pool:
+                        continue
 
-                        # Real human distribution loss: KL+CC + differentiable histogram SIM!
-                        l_sal = jt_train.kl_cc_loss(out["sal_logits"], sal_t)
-                        p_prob = out["sal_probs"].squeeze(1)
-                        p_norm = p_prob / (p_prob.sum(dim=(1, 2), keepdim=True) + 1e-8)
-                        q_norm = sal_t / (sal_t.sum(dim=(1, 2), keepdim=True) + 1e-8)
-                        sim_loss = 1.0 - torch.minimum(p_norm, q_norm).sum(dim=(1, 2)).mean()
-                        loss = l_sal + 0.35 * sim_loss
+                    chunk_losses: list[float] = []
+                    for ep in range(1, epochs_per_chunk + 1):
+                        rng.shuffle(pool)
+                        model.train()
+                        ep_losses: list[float] = []
+                        for start in range(0, len(pool), batch_size):
+                            batch = pool[start : start + batch_size]
+                            rgb_t, sal_t, _drv, _dens, _regs = jt_train._load_batch_tensors(batch, td, torch, device)
+                            # Mild photometric jitter (preserves layout geometry & reading order)
+                            gain = 1.0 + (torch.rand((rgb_t.size(0), 1, 1, 1), device=device) * 0.16 - 0.08)
+                            bias = torch.rand((rgb_t.size(0), 1, 1, 1), device=device) * 0.06 - 0.03
+                            rgb_aug = torch.clamp(rgb_t * gain + bias, 0.0, 1.0)
 
-                        if replay_records:
-                            rsamp = [replay_records[rng.randrange(len(replay_records))] for _ in range(min(4, len(replay_records)))]
-                            r_rgb, r_sal, r_drv, r_dens, r_regs = jt_train._load_batch_tensors(rsamp, replay_root, torch, device)
-                            r_out = model(r_rgb)
-                            l_r = jt_train.kl_cc_loss(r_out["sal_logits"], r_sal)
-                            if r_regs and any(r_regs):
-                                l_r = l_r + 0.4 * jt_train.driver_disentanglement_loss(r_out["driver_maps"], r_drv) + 0.2 * F.mse_loss(r_out["dens_pred"], r_dens)
-                            loss = loss + 0.45 * l_r
+                            optimizer.zero_grad(set_to_none=True)
+                            out = model(rgb_aug)
 
-                        if notan_records:
-                            nsamp = [notan_records[rng.randrange(len(notan_records))] for _ in range(min(4, len(notan_records)))]
-                            n_rgb, n_sal, n_drv, n_dens, n_regs = jt_train._load_batch_tensors(nsamp, notan_root, torch, device)
-                            n_out = model(n_rgb)
-                            l_n = jt_train.kl_cc_loss(n_out["sal_logits"], n_sal)
-                            if n_regs and any(n_regs):
-                                l_n = l_n + 0.4 * jt_train.driver_disentanglement_loss(n_out["driver_maps"], n_drv) + 0.2 * F.mse_loss(n_out["dens_pred"], n_dens)
-                            loss = loss + 0.35 * l_n
+                            # Real human distribution loss: KL+CC + differentiable SIM + L1
+                            l_sal = jt_train.kl_cc_loss(out["sal_logits"], sal_t)
+                            p_prob = out["sal_probs"].squeeze(1)
+                            p_norm = p_prob / (p_prob.sum(dim=(1, 2), keepdim=True) + 1e-8)
+                            q_norm = sal_t / (sal_t.sum(dim=(1, 2), keepdim=True) + 1e-8)
+                            sim_loss = 1.0 - torch.minimum(p_norm, q_norm).sum(dim=(1, 2)).mean()
+                            l1_loss = F.l1_loss(p_norm, q_norm) * 100.0
+                            loss = l_sal + 0.50 * sim_loss + 0.20 * l1_loss
 
-                        loss.backward()
-                        optimizer.step()
-                        scheduler.step()
-                        lval = float(loss.detach().cpu().item())
-                        ep_losses.append(lval)
-                        chunk_losses.append(lval)
+                            if replay_records:
+                                rsamp = [replay_records[rng.randrange(len(replay_records))] for _ in range(min(6, len(replay_records)))]
+                                r_rgb, r_sal, r_drv, r_dens, r_regs = jt_train._load_batch_tensors(rsamp, replay_root, torch, device)
+                                r_out = model(r_rgb)
+                                l_r = jt_train.kl_cc_loss(r_out["sal_logits"], r_sal)
+                                if r_regs and any(r_regs):
+                                    l_r = l_r + driver_w * jt_train.driver_disentanglement_loss(r_out["driver_maps"], r_drv) + 0.2 * F.mse_loss(r_out["dens_pred"], r_dens)
+                                loss = loss + 0.45 * l_r
 
-                    print(f"  [chunk {ci + 1} ep {ep}/{epochs_per_chunk}] mean_loss={statistics.mean(ep_losses):.4f}", flush=True)
+                            if notan_records:
+                                nsamp = [notan_records[rng.randrange(len(notan_records))] for _ in range(min(6, len(notan_records)))]
+                                n_rgb, n_sal, n_drv, n_dens, n_regs = jt_train._load_batch_tensors(nsamp, notan_root, torch, device)
+                                n_out = model(n_rgb)
+                                l_n = jt_train.kl_cc_loss(n_out["sal_logits"], n_sal)
+                                if n_regs and any(n_regs):
+                                    l_n = l_n + driver_w * jt_train.driver_disentanglement_loss(n_out["driver_maps"], n_drv) + 0.2 * F.mse_loss(n_out["dens_pred"], n_dens)
+                                loss = loss + 0.35 * l_n
 
-                c_mean = round(statistics.mean(chunk_losses), 4)
-                entry: dict[str, Any] = {
-                    "chunk": ci + 1,
-                    "imp1k_kept": len(imp_clean),
-                    "ueyes_kept": len(uey_clean),
-                    "mean_loss": c_mean,
-                }
-                if args.eval_notan_val and Path(args.eval_notan_val).is_file():
-                    entry["notan_val"] = _eval_foundation(model, Path(args.eval_notan_val), torch, device)
-                if args.eval_color_val and Path(args.eval_color_val).is_file():
-                    entry["color_val"] = _eval_foundation(model, Path(args.eval_color_val), torch, device)
-                history.append(entry)
-                if c_mean <= best_loss:
-                    best_loss = c_mean
-                    torch.save({"model": model.state_dict(), "chunk": ci + 1, "loss": best_loss}, str(best_path))
-                print(f"[v6_human chunk {ci + 1} DONE] loss={c_mean} notan={entry.get('notan_val')} color={entry.get('color_val')}", flush=True)
+                            loss.backward()
+                            optimizer.step()
+                            scheduler.step()
+                            lval = float(loss.detach().cpu().item())
+                            ep_losses.append(lval)
+                            chunk_losses.append(lval)
+
+                        print(f"  [chunk {ci + 1} ep {ep}/{epochs_per_chunk}] mean_loss={statistics.mean(ep_losses):.4f}", flush=True)
+
+                    c_mean = round(statistics.mean(chunk_losses), 4)
+                    entry: dict[str, Any] = {
+                        "chunk": ci + 1,
+                        "imp1k_kept": len(imp_clean),
+                        "ueyes_kept": len(uey_clean),
+                        "mean_loss": c_mean,
+                    }
+                    if val_pool:
+                        entry["human_val"] = _eval_human_torch(model, val_pool, val_dir, torch, device)
+                    if args.eval_notan_val and Path(args.eval_notan_val).is_file():
+                        entry["notan_val"] = _eval_foundation(model, Path(args.eval_notan_val), torch, device)
+                    if args.eval_color_val and Path(args.eval_color_val).is_file():
+                        entry["color_val"] = _eval_foundation(model, Path(args.eval_color_val), torch, device)
+                    history.append(entry)
+
+                    # Crash-resilient per-chunk save
+                    torch.save({"model": model.state_dict(), "chunk": ci + 1, "loss": c_mean}, str(latest_path))
+                    found_ok = True
+                    if "notan_val" in entry and entry["notan_val"]["top1"] < 0.95:
+                        found_ok = False
+                    if "color_val" in entry and entry["color_val"]["top1"] < 0.95:
+                        found_ok = False
+
+                    if val_pool and found_ok:
+                        vcc = float(entry["human_val"]["cc"])
+                        if vcc >= best_val_cc:
+                            best_val_cc = vcc
+                            best_loss = c_mean
+                            torch.save({"model": model.state_dict(), "chunk": ci + 1, "val_cc": best_val_cc, "loss": c_mean}, str(best_path))
+                    elif c_mean <= best_loss:
+                        best_loss = c_mean
+                        torch.save({"model": model.state_dict(), "chunk": ci + 1, "loss": best_loss}, str(best_path))
+
+                    summary_live = {
+                        "stage": "v7_human_full" if chunks >= 8 else "v6_human_graphic",
+                        "total_human_samples": total_samples,
+                        "chunks": len(history),
+                        "best_val_cc": round(best_val_cc, 4) if best_val_cc > -1e8 else None,
+                        "best_loss": round(best_loss, 6) if best_loss < float("inf") else None,
+                        "onnx_path": str(onnx_path),
+                        "history": history,
+                    }
+                    (out_dir / "metrics.json").write_text(json.dumps(summary_live, indent=2, ensure_ascii=False), encoding="utf-8")
+                    print(
+                        f"[chunk {ci + 1} DONE] loss={c_mean} human_val={entry.get('human_val')} "
+                        f"notan={entry.get('notan_val')} color={entry.get('color_val')}",
+                        flush=True,
+                    )
     finally:
         imp_src.close()
         uey_src.close()
+        uey_val_src.close()
 
-    torch.save({"model": model.state_dict(), "stage": "v6_human_graphic_final"}, str(out_dir / "final.pt"))
+    torch.save({"model": model.state_dict(), "stage": "human_graphic_final"}, str(out_dir / "final.pt"))
+    if best_path.is_file():
+        bckpt = torch.load(str(best_path), map_location=device)
+        bstate = bckpt.get("model", bckpt) if isinstance(bckpt, dict) else bckpt
+        model.load_state_dict(bstate, strict=False)
+        cc_str = f"{best_val_cc:.4f}" if best_val_cc > -1e8 else "n/a"
+        print(f"[human_train] Exporting peak checkpoint {best_path} (best_val_cc={cc_str})", flush=True)
     _export_onnx_v2(model, onnx_path, torch)
     print(f"Exported ONNX: {onnx_path}", flush=True)
 
     summary = {
-        "stage": "v6_human_graphic",
+        "stage": "v7_human_full" if chunks >= 8 else "v6_human_graphic",
         "total_human_samples": total_samples,
         "chunks": len(history),
+        "best_val_cc": round(best_val_cc, 4) if best_val_cc > -1e8 else None,
         "best_loss": round(best_loss, 6) if best_loss < float("inf") else None,
         "onnx_path": str(onnx_path),
         "history": history,
@@ -392,11 +498,14 @@ def run_eval_human(args: argparse.Namespace) -> dict[str, Any]:
                     flush=True,
                 )
 
-            # Render GT vs Pred side-by-side sheet (Original | Human GT | v5 Synthetic | v6 Real Human)
+            # Render GT vs Pred side-by-side sheet (Original | Human GT | prev | latest)
             if picked_for_sheet:
                 tw, lh = 196, 22
                 cols_labels = ["Original", "Human GT"]
-                cmp_labels = [lbl for lbl in ("v5_graphic", "v6_human_graphic") if lbl in sessions]
+                if "v6_human_graphic" in sessions and "v7_human_full" in sessions:
+                    cmp_labels = ["v6_human_graphic", "v7_human_full"]
+                else:
+                    cmp_labels = [lbl for lbl in ("v5_graphic", "v6_human_graphic") if lbl in sessions]
                 if len(cmp_labels) < 2:
                     cmp_labels = [lbl for lbl, _ in model_specs][-2:]
                 cols_labels.extend(cmp_labels)
@@ -419,7 +528,8 @@ def run_eval_human(args: argparse.Namespace) -> dict[str, Any]:
                         tiles.append(_overlay_heatmap(pil_rgb, preds_map[cl], size=tw))
                     for ci, timg in enumerate(tiles):
                         sheet.paste(timg, (ci * tw, oy + lh))
-                vis_path = out_dir / "v6_human_gt_vs_pred.png"
+                vis_name = str(getattr(args, "vis_name", "v6_human_gt_vs_pred.png"))
+                vis_path = out_dir / vis_name
                 sheet.save(vis_path)
                 comparison["visual_sheet"] = str(vis_path)
                 print(f"Wrote visual GT-vs-Pred sheet: {vis_path}", flush=True)
@@ -455,6 +565,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--eval-color-val", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default="out/v6_human_graphic")
     parser.add_argument("--onnx-name", type=str, default="jiangtun-v6-human-graphic.onnx")
+    parser.add_argument("--driver-replay-weight", type=float, default=0.85)
+    parser.add_argument("--val-imp1k-offset", type=int, default=840)
+    parser.add_argument("--val-imp1k-count", type=int, default=0)
+    parser.add_argument("--val-ueyes-offset", type=int, default=40)
+    parser.add_argument("--val-ueyes-count", type=int, default=0)
+    parser.add_argument("--vis-name", type=str, default="v6_human_gt_vs_pred.png")
 
     parser.add_argument("--imp1k-eval-offset", type=int, default=880)
     parser.add_argument("--imp1k-eval-count", type=int, default=40)

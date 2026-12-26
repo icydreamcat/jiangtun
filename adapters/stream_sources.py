@@ -16,11 +16,13 @@ Stdlib + Pillow + NumPy only (strictly NO ``torch`` import). Supports:
 
 from __future__ import annotations
 
+import concurrent.futures
 import http.client
 import io
 import json
 import re
 import ssl
+import struct
 import subprocess
 import sys
 import time
@@ -28,6 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from collections import OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any
@@ -139,6 +142,53 @@ def _parse_next_link(link_header: str | None) -> str | None:
         return None
     match = _NEXT_LINK_RE.search(link_header)
     return match.group(1) if match else None
+
+
+def _extract_zip_member_direct(
+    url: str,
+    total_size: int,
+    zinfo: zipfile.ZipInfo,
+    *,
+    timeout: float = 18.0,
+    retries: int = 3,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> bytes:
+    """Statelessly fetch, decompress, and CRC-verify one ZIP/ZIP64 member via HTTP Range."""
+    fname_len_est = len(zinfo.filename.encode("utf-8", errors="replace"))
+    start = int(zinfo.header_offset)
+    end = min(int(total_size) - 1, start + 30 + fname_len_est + 512 + int(zinfo.compress_size))
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": user_agent, "Range": f"bytes={start}-{end}"},
+    )
+    raw = _fetch_bytes_with_retry(req, timeout=timeout, retries=retries)
+    if len(raw) < 30 or raw[:4] != b"PK\x03\x04":
+        raise zipfile.BadZipFile(f"Invalid local header for {zinfo.filename}")
+    fname_len, extra_len = struct.unpack("<HH", raw[26:30])
+    data_start = 30 + fname_len + extra_len
+    needed_total = data_start + int(zinfo.compress_size)
+    if len(raw) < needed_total:
+        tail_start = start + len(raw)
+        tail_end = min(int(total_size) - 1, start + needed_total - 1)
+        tail_req = urllib.request.Request(
+            url,
+            headers={"User-Agent": user_agent, "Range": f"bytes={tail_start}-{tail_end}"},
+        )
+        raw = raw + _fetch_bytes_with_retry(tail_req, timeout=timeout, retries=retries)
+    comp = raw[data_start : data_start + int(zinfo.compress_size)]
+    if zinfo.compress_type == zipfile.ZIP_STORED:
+        out = comp
+    elif zinfo.compress_type == zipfile.ZIP_DEFLATED:
+        out = zlib.decompress(comp, -15)
+    else:
+        raise zipfile.BadZipFile(f"Unsupported compression {zinfo.compress_type} for {zinfo.filename}")
+    actual_crc = zlib.crc32(out) & 0xFFFFFFFF
+    expected_crc = int(zinfo.CRC) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise zipfile.BadZipFile(
+            f"CRC mismatch for {zinfo.filename}: expected {expected_crc:#x}, got {actual_crc:#x}"
+        )
+    return out
 
 
 class HttpRangeFile(io.RawIOBase):
@@ -301,12 +351,14 @@ class Imp1kStreamSource:
         self,
         url: str = DEFAULT_IMP1K_URL,
         *,
-        timeout: float = 30.0,
-        retries: int = 4,
+        timeout: float = 20.0,
+        retries: int = 5,
+        max_workers: int = 4,
     ) -> None:
         self.url = url
         self.timeout = timeout
         self.retries = retries
+        self.max_workers = max(1, int(max_workers))
         self._remote: HttpRangeFile | None = None
         self._zf: zipfile.ZipFile | None = None
         self._cached_pairs: list[tuple[str, str, str, str]] | None = None
@@ -389,29 +441,27 @@ class Imp1kStreamSource:
         img_dir.mkdir(parents=True, exist_ok=True)
         map_dir.mkdir(parents=True, exist_ok=True)
 
-        records: list[dict[str, Any]] = []
         zf, pairs = self._ensure_open()
+        assert self._remote is not None
+        total_size = self._remote.size
         selected = pairs[max(0, offset) : max(0, offset) + max(0, count)]
-        for cat, stem, img_member, map_member in selected:
+        tasks: list[tuple[int, str, str, Path, Path, zipfile.ZipInfo, zipfile.ZipInfo]] = []
+        for idx, (cat, stem, img_member, map_member) in enumerate(selected):
             img_ext = Path(img_member).suffix.lower()
             map_ext = Path(map_member).suffix.lower()
             rec_id = f"{cat}_{stem}"
             img_out = img_dir / f"{rec_id}{img_ext}"
             map_out = map_dir / f"{rec_id}{map_ext}"
+            tasks.append((idx, cat, rec_id, img_out, map_out, zf.getinfo(img_member), zf.getinfo(map_member)))
 
+        def _dl_pair(item: tuple[int, str, str, Path, Path, zipfile.ZipInfo, zipfile.ZipInfo]) -> tuple[int, dict[str, Any] | None]:
+            idx, cat, rec_id, img_out, map_out, zi_img, zi_map = item
             try:
-                with zf.open(img_member, "r") as src:
-                    img_out.write_bytes(src.read())
-                with zf.open(map_member, "r") as src:
-                    map_out.write_bytes(src.read())
-            except Exception as exc:
-                print(f"[imp1k] skipping {rec_id}: {exc}", flush=True)
-                img_out.unlink(missing_ok=True)
-                map_out.unlink(missing_ok=True)
-                continue
-
-            records.append(
-                {
+                img_bytes = _extract_zip_member_direct(self.url, total_size, zi_img, timeout=self.timeout, retries=self.retries)
+                map_bytes = _extract_zip_member_direct(self.url, total_size, zi_map, timeout=self.timeout, retries=self.retries)
+                img_out.write_bytes(img_bytes)
+                map_out.write_bytes(map_bytes)
+                return idx, {
                     "id": rec_id,
                     "family": f"imp1k_{cat}",
                     "stage": "real",
@@ -420,8 +470,18 @@ class Imp1kStreamSource:
                     "regions_gt": [],
                     "_base_dir": str(out_dir),
                 }
-            )
-        return records
+            except Exception as exc:
+                print(f"[imp1k] skipping {rec_id}: {exc}", flush=True)
+                img_out.unlink(missing_ok=True)
+                map_out.unlink(missing_ok=True)
+                return idx, None
+
+        results: list[tuple[int, dict[str, Any] | None]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            for res in pool.map(_dl_pair, tasks):
+                results.append(res)
+        results.sort(key=lambda pair: pair[0])
+        return [rec for _, rec in results if rec is not None]
 
 
 class UEyesStreamSource:
@@ -433,14 +493,16 @@ class UEyesStreamSource:
         *,
         split: str = "Train",
         window: str = "3s",
-        timeout: float = 30.0,
-        retries: int = 4,
+        timeout: float = 18.0,
+        retries: int = 3,
+        max_workers: int = 8,
     ) -> None:
         self.url = url
         self.split = split
         self.window = window
         self.timeout = timeout
         self.retries = retries
+        self.max_workers = max(1, int(max_workers))
         self._remote: HttpRangeFile | None = None
         self._zf: zipfile.ZipFile | None = None
         self._cached_pairs: list[tuple[str, str, str, str]] | None = None
@@ -536,29 +598,27 @@ class UEyesStreamSource:
         img_dir.mkdir(parents=True, exist_ok=True)
         map_dir.mkdir(parents=True, exist_ok=True)
 
-        records: list[dict[str, Any]] = []
         zf, pairs = self._ensure_open()
+        assert self._remote is not None
+        total_size = self._remote.size
         selected = pairs[max(0, offset) : max(0, offset) + max(0, count)]
-        for cat, stem, img_member, map_member in selected:
+        tasks: list[tuple[int, str, str, Path, Path, zipfile.ZipInfo, zipfile.ZipInfo]] = []
+        for idx, (cat, stem, img_member, map_member) in enumerate(selected):
             img_ext = Path(img_member).suffix.lower()
             map_ext = Path(map_member).suffix.lower()
             rec_id = f"{cat}_{stem}"
             img_out = img_dir / f"{rec_id}{img_ext}"
             map_out = map_dir / f"{rec_id}{map_ext}"
+            tasks.append((idx, cat, rec_id, img_out, map_out, zf.getinfo(img_member), zf.getinfo(map_member)))
 
+        def _dl_pair(item: tuple[int, str, str, Path, Path, zipfile.ZipInfo, zipfile.ZipInfo]) -> tuple[int, dict[str, Any] | None]:
+            idx, cat, rec_id, img_out, map_out, zi_img, zi_map = item
             try:
-                with zf.open(img_member, "r") as src:
-                    img_out.write_bytes(src.read())
-                with zf.open(map_member, "r") as src:
-                    map_out.write_bytes(src.read())
-            except Exception as exc:
-                print(f"[ueyes] skipping {rec_id}: {exc}", flush=True)
-                img_out.unlink(missing_ok=True)
-                map_out.unlink(missing_ok=True)
-                continue
-
-            records.append(
-                {
+                img_bytes = _extract_zip_member_direct(self.url, total_size, zi_img, timeout=self.timeout, retries=self.retries)
+                map_bytes = _extract_zip_member_direct(self.url, total_size, zi_map, timeout=self.timeout, retries=self.retries)
+                img_out.write_bytes(img_bytes)
+                map_out.write_bytes(map_bytes)
+                return idx, {
                     "id": rec_id,
                     "family": f"ueyes_{cat}",
                     "stage": "real",
@@ -567,8 +627,18 @@ class UEyesStreamSource:
                     "regions_gt": [],
                     "_base_dir": str(out_dir),
                 }
-            )
-        return records
+            except Exception as exc:
+                print(f"[ueyes] skipping {rec_id}: {exc}", flush=True)
+                img_out.unlink(missing_ok=True)
+                map_out.unlink(missing_ok=True)
+                return idx, None
+
+        results: list[tuple[int, dict[str, Any] | None]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            for res in pool.map(_dl_pair, tasks):
+                results.append(res)
+        results.sort(key=lambda pair: pair[0])
+        return [rec for _, rec in results if rec is not None]
 
 
 class SaliconHfStreamSource:

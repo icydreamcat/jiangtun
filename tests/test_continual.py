@@ -20,6 +20,7 @@ for _p in (str(_ROOT), str(_PY_DIR)):
 from adapters.stream_sources import (  # noqa: E402
     Imp1kStreamSource,
     UEyesStreamSource,
+    _extract_zip_member_direct,
     _make_ssl_context,
     audit_chunk,
     render_audit_sheet,
@@ -89,6 +90,31 @@ class TestUEyesPairZipEntries(unittest.TestCase):
         self.assertEqual([p[0] for p in train_pairs], ["desktop", "mobile", "poster", "web"])
         self.assertEqual([p[1] for p in test_pairs], ["t1"])
         self.assertIsNotNone(_make_ssl_context())
+
+    def test_extract_zip_member_direct_stored_and_deflated(self) -> None:
+        import io
+        import zipfile
+        from unittest import mock
+        import adapters.stream_sources as ss
+
+        buf = io.BytesIO()
+        payload_s = b"stored-payload-123456"
+        payload_d = b"deflated-" * 40
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("a/stored.bin", payload_s, compress_type=zipfile.ZIP_STORED)
+            zf.writestr("a/deflated.bin", payload_d, compress_type=zipfile.ZIP_DEFLATED)
+        blob = buf.getvalue()
+
+        def fake_fetch(req, timeout=18.0, retries=3):
+            rng = req.headers["Range"].split("=", 1)[1]
+            s, e = rng.split("-", 1)
+            return blob[int(s) : int(e) + 1]
+
+        with zipfile.ZipFile(io.BytesIO(blob), "r") as zf, mock.patch.object(ss, "_fetch_bytes_with_retry", side_effect=fake_fetch):
+            out_s = _extract_zip_member_direct("https://example/x.zip", len(blob), zf.getinfo("a/stored.bin"))
+            out_d = _extract_zip_member_direct("https://example/x.zip", len(blob), zf.getinfo("a/deflated.bin"))
+        self.assertEqual(out_s, payload_s)
+        self.assertEqual(out_d, payload_d)
 
 
 class TestAuditAndSheet(unittest.TestCase):
