@@ -16,9 +16,11 @@ Stdlib + Pillow + NumPy only (strictly NO ``torch`` import). Supports:
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import re
+import ssl
 import subprocess
 import sys
 import time
@@ -35,29 +37,81 @@ from PIL import Image, ImageDraw
 
 DEFAULT_USER_AGENT = "jiangtun/0.1"
 DEFAULT_IMP1K_URL = "https://predimportance.mit.edu/data/imp1k.zip"
+DEFAULT_UEYES_URL = "https://zenodo.org/api/records/8010312/files/UEyes_dataset.zip/content"
 DEFAULT_SALICON_REPO = "TPagent/salicon"
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"', re.IGNORECASE)
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+\d+-\d+/(\d+|\*)", re.IGNORECASE)
+
+_RETRYABLE_EXCS = (
+    urllib.error.HTTPError,
+    urllib.error.URLError,
+    ssl.SSLError,
+    http.client.IncompleteRead,
+    http.client.HTTPException,
+    TimeoutError,
+    OSError,
+)
+
+
+def _make_ssl_context() -> ssl.SSLContext:
+    """Create a TLS context tolerant of legacy servers closing without close_notify."""
+    ctx = ssl.create_default_context()
+    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0x80000)
+    return ctx
 
 
 def _urlopen_with_retry(
     req: urllib.request.Request,
     *,
     timeout: float = 30.0,
-    retries: int = 3,
+    retries: int = 4,
 ) -> Any:
-    """Execute an HTTP request with bounded retry and exponential backoff."""
+    """Execute an HTTP request with bounded retry, SSL EOF tolerance, and backoff."""
+    ctx = _make_ssl_context()
     last_exc: Exception | None = None
     for attempt in range(max(1, retries)):
         try:
-            return urllib.request.urlopen(req, timeout=timeout)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            cur_req = req
+            if attempt > 0:
+                headers = dict(req.headers)
+                headers["Connection"] = "close"
+                cur_req = urllib.request.Request(req.full_url, headers=headers, method=req.get_method())
+            return urllib.request.urlopen(cur_req, timeout=timeout, context=ctx)
+        except _RETRYABLE_EXCS as exc:
             last_exc = exc
             if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429):
                 raise
             if attempt + 1 < retries:
-                time.sleep(0.5 * (2**attempt))
+                time.sleep(0.6 * (2**attempt))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _fetch_bytes_with_retry(
+    req: urllib.request.Request,
+    *,
+    timeout: float = 30.0,
+    retries: int = 4,
+) -> bytes:
+    """Fetch full HTTP response body with retries covering both connect and read."""
+    ctx = _make_ssl_context()
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            cur_req = req
+            if attempt > 0:
+                headers = dict(req.headers)
+                headers["Connection"] = "close"
+                cur_req = urllib.request.Request(req.full_url, headers=headers, method=req.get_method())
+            with urllib.request.urlopen(cur_req, timeout=timeout, context=ctx) as resp:
+                return resp.read()
+        except _RETRYABLE_EXCS as exc:
+            last_exc = exc
+            if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429):
+                raise
+            if attempt + 1 < retries:
+                time.sleep(0.6 * (2**attempt))
     assert last_exc is not None
     raise last_exc
 
@@ -67,14 +121,13 @@ def _download_file(
     dest: Path,
     *,
     timeout: float = 30.0,
-    retries: int = 3,
+    retries: int = 4,
     user_agent: str = DEFAULT_USER_AGENT,
 ) -> None:
     """Download a single URL to disk atomically with retry."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": user_agent})
-    with _urlopen_with_retry(req, timeout=timeout, retries=retries) as resp:
-        data = resp.read()
+    data = _fetch_bytes_with_retry(req, timeout=timeout, retries=retries)
     tmp = dest.with_suffix(dest.suffix + ".part")
     tmp.write_bytes(data)
     tmp.replace(dest)
@@ -158,8 +211,7 @@ class HttpRangeFile(io.RawIOBase):
                 "Range": f"bytes={start}-{end_inclusive}",
             },
         )
-        with _urlopen_with_retry(req, timeout=self.timeout, retries=self.retries) as resp:
-            data = resp.read()
+        data = _fetch_bytes_with_retry(req, timeout=self.timeout, retries=self.retries)
         self.bytes_downloaded += len(data)
         expected = end_inclusive - start + 1
         if len(data) > expected:
@@ -250,11 +302,30 @@ class Imp1kStreamSource:
         url: str = DEFAULT_IMP1K_URL,
         *,
         timeout: float = 30.0,
-        retries: int = 3,
+        retries: int = 4,
     ) -> None:
         self.url = url
         self.timeout = timeout
         self.retries = retries
+        self._remote: HttpRangeFile | None = None
+        self._zf: zipfile.ZipFile | None = None
+        self._cached_pairs: list[tuple[str, str, str, str]] | None = None
+
+    def _ensure_open(self) -> tuple[zipfile.ZipFile, list[tuple[str, str, str, str]]]:
+        if self._zf is None or self._cached_pairs is None:
+            self._remote = HttpRangeFile(self.url, timeout=self.timeout, retries=self.retries)
+            self._zf = zipfile.ZipFile(self._remote, "r")
+            self._cached_pairs = self.pair_zip_names(self._zf.namelist())
+        return self._zf, self._cached_pairs
+
+    def close(self) -> None:
+        if self._zf is not None:
+            try:
+                self._zf.close()
+            except Exception:
+                pass
+            self._zf = None
+        self._remote = None
 
     @staticmethod
     def pair_zip_names(names: list[str]) -> list[tuple[str, str, str, str]]:
@@ -319,33 +390,184 @@ class Imp1kStreamSource:
         map_dir.mkdir(parents=True, exist_ok=True)
 
         records: list[dict[str, Any]] = []
-        remote = HttpRangeFile(self.url, timeout=self.timeout, retries=self.retries)
-        with zipfile.ZipFile(remote, "r") as zf:
-            pairs = self.pair_zip_names(zf.namelist())
-            selected = pairs[max(0, offset) : max(0, offset) + max(0, count)]
-            for cat, stem, img_member, map_member in selected:
-                img_ext = Path(img_member).suffix.lower()
-                map_ext = Path(map_member).suffix.lower()
-                rec_id = f"{cat}_{stem}"
-                img_out = img_dir / f"{rec_id}{img_ext}"
-                map_out = map_dir / f"{rec_id}{map_ext}"
+        zf, pairs = self._ensure_open()
+        selected = pairs[max(0, offset) : max(0, offset) + max(0, count)]
+        for cat, stem, img_member, map_member in selected:
+            img_ext = Path(img_member).suffix.lower()
+            map_ext = Path(map_member).suffix.lower()
+            rec_id = f"{cat}_{stem}"
+            img_out = img_dir / f"{rec_id}{img_ext}"
+            map_out = map_dir / f"{rec_id}{map_ext}"
 
+            try:
                 with zf.open(img_member, "r") as src:
                     img_out.write_bytes(src.read())
                 with zf.open(map_member, "r") as src:
                     map_out.write_bytes(src.read())
+            except Exception as exc:
+                print(f"[imp1k] skipping {rec_id}: {exc}", flush=True)
+                img_out.unlink(missing_ok=True)
+                map_out.unlink(missing_ok=True)
+                continue
 
-                records.append(
-                    {
-                        "id": rec_id,
-                        "family": f"imp1k_{cat}",
-                        "stage": "real",
-                        "image_path": img_out.relative_to(out_dir).as_posix(),
-                        "target_sal_path": map_out.relative_to(out_dir).as_posix(),
-                        "regions_gt": [],
-                        "_base_dir": str(out_dir),
-                    }
-                )
+            records.append(
+                {
+                    "id": rec_id,
+                    "family": f"imp1k_{cat}",
+                    "stage": "real",
+                    "image_path": img_out.relative_to(out_dir).as_posix(),
+                    "target_sal_path": map_out.relative_to(out_dir).as_posix(),
+                    "regions_gt": [],
+                    "_base_dir": str(out_dir),
+                }
+            )
+        return records
+
+
+class UEyesStreamSource:
+    """Streams real human eye-tracked UI/poster heatmaps from Zenodo UEyes via HTTP Range."""
+
+    def __init__(
+        self,
+        url: str = DEFAULT_UEYES_URL,
+        *,
+        split: str = "Train",
+        window: str = "3s",
+        timeout: float = 30.0,
+        retries: int = 4,
+    ) -> None:
+        self.url = url
+        self.split = split
+        self.window = window
+        self.timeout = timeout
+        self.retries = retries
+        self._remote: HttpRangeFile | None = None
+        self._zf: zipfile.ZipFile | None = None
+        self._cached_pairs: list[tuple[str, str, str, str]] | None = None
+
+    @staticmethod
+    def pair_zip_entries(
+        names: list[str],
+        csv_text: str,
+        *,
+        split: str = "Train",
+        window: str = "3s",
+    ) -> list[tuple[str, str, str, str]]:
+        """Pair UEyes images with ``saliency_maps/heatmaps_{window}/`` maps.
+
+        Returns round-robin interleaved ``(category, stem, img_member, map_member)``
+        tuples across sorted categories (``desktop``, ``mobile``, ``poster``, ``web``).
+        """
+        img_members: dict[str, str] = {}
+        map_members: dict[str, str] = {}
+        map_prefix = f"ueyes_dataset/saliency_maps/heatmaps_{window.lower()}/"
+
+        for raw_name in names:
+            norm = raw_name.replace("\\", "/")
+            if norm.endswith("/") or norm.startswith("__MACOSX/"):
+                continue
+            low = norm.lower()
+            fname = Path(norm).name
+            if not fname or fname.startswith("."):
+                continue
+            ext = Path(fname).suffix.lower()
+            if ext not in _IMAGE_EXTS:
+                continue
+            if low.startswith("ueyes_dataset/images/"):
+                img_members[fname.lower()] = raw_name
+            elif low.startswith(map_prefix):
+                map_members[Path(fname).stem.lower()] = raw_name
+
+        want_split = split.strip().lower()
+        by_cat: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+        lines = [ln.strip() for ln in csv_text.splitlines() if ln.strip()]
+        for ln in lines[1:]:
+            parts = [p.strip() for p in ln.split(";")]
+            if len(parts) < 4:
+                continue
+            image_name, category, _block, row_split = parts[0], parts[1], parts[2], parts[3]
+            if row_split.lower() != want_split:
+                continue
+            img_member = img_members.get(image_name.lower())
+            stem = Path(image_name).stem
+            map_member = map_members.get(stem.lower())
+            if img_member and map_member:
+                by_cat[category].append((category, stem, img_member, map_member))
+
+        categories = sorted(by_cat.keys())
+        interleaved: list[tuple[str, str, str, str]] = []
+        idx = 0
+        while True:
+            added = False
+            for cat in categories:
+                items = by_cat[cat]
+                if idx < len(items):
+                    interleaved.append(items[idx])
+                    added = True
+            if not added:
+                break
+            idx += 1
+        return interleaved
+
+    def _ensure_open(self) -> tuple[zipfile.ZipFile, list[tuple[str, str, str, str]]]:
+        if self._zf is None or self._cached_pairs is None:
+            self._remote = HttpRangeFile(self.url, timeout=self.timeout, retries=self.retries)
+            self._zf = zipfile.ZipFile(self._remote, "r")
+            csv_text = self._zf.read("UEyes_dataset/image_types.csv").decode("utf-8", errors="ignore")
+            self._cached_pairs = self.pair_zip_entries(
+                self._zf.namelist(), csv_text, split=self.split, window=self.window
+            )
+        return self._zf, self._cached_pairs
+
+    def close(self) -> None:
+        if self._zf is not None:
+            try:
+                self._zf.close()
+            except Exception:
+                pass
+            self._zf = None
+        self._remote = None
+
+    def fetch_chunk(self, offset: int, count: int, out_dir: Path) -> list[dict[str, Any]]:
+        """Extract only ``pairs[offset : offset + count]`` from remote UEyes zip."""
+        out_dir = Path(out_dir)
+        img_dir = out_dir / "ueyes_imgs"
+        map_dir = out_dir / "ueyes_maps"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        map_dir.mkdir(parents=True, exist_ok=True)
+
+        records: list[dict[str, Any]] = []
+        zf, pairs = self._ensure_open()
+        selected = pairs[max(0, offset) : max(0, offset) + max(0, count)]
+        for cat, stem, img_member, map_member in selected:
+            img_ext = Path(img_member).suffix.lower()
+            map_ext = Path(map_member).suffix.lower()
+            rec_id = f"{cat}_{stem}"
+            img_out = img_dir / f"{rec_id}{img_ext}"
+            map_out = map_dir / f"{rec_id}{map_ext}"
+
+            try:
+                with zf.open(img_member, "r") as src:
+                    img_out.write_bytes(src.read())
+                with zf.open(map_member, "r") as src:
+                    map_out.write_bytes(src.read())
+            except Exception as exc:
+                print(f"[ueyes] skipping {rec_id}: {exc}", flush=True)
+                img_out.unlink(missing_ok=True)
+                map_out.unlink(missing_ok=True)
+                continue
+
+            records.append(
+                {
+                    "id": rec_id,
+                    "family": f"ueyes_{cat}",
+                    "stage": "real",
+                    "image_path": img_out.relative_to(out_dir).as_posix(),
+                    "target_sal_path": map_out.relative_to(out_dir).as_posix(),
+                    "regions_gt": [],
+                    "_base_dir": str(out_dir),
+                }
+            )
         return records
 
 

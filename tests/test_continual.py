@@ -17,7 +17,13 @@ for _p in (str(_ROOT), str(_PY_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from adapters.stream_sources import Imp1kStreamSource, audit_chunk, render_audit_sheet  # noqa: E402
+from adapters.stream_sources import (  # noqa: E402
+    Imp1kStreamSource,
+    UEyesStreamSource,
+    _make_ssl_context,
+    audit_chunk,
+    render_audit_sheet,
+)
 from jiangtun.continual import load_cursor, save_cursor, should_accept_update  # noqa: E402
 
 
@@ -53,6 +59,36 @@ class TestImp1kPairZipNames(unittest.TestCase):
         self.assertEqual(pairs[5][1], "a2")
         self.assertEqual(pairs[0][2], "imp1k/imgs/ads/a1.jpg")
         self.assertEqual(pairs[0][3], "imp1k/maps/ads/a1.png")
+
+
+class TestUEyesPairZipEntries(unittest.TestCase):
+    def test_split_isolation_and_round_robin(self) -> None:
+        names = [
+            "__MACOSX/UEyes_dataset/images/._d1.png",
+            "UEyes_dataset/images/d1.png",
+            "UEyes_dataset/images/m1.png",
+            "UEyes_dataset/images/p1.jpg",
+            "UEyes_dataset/images/w1.png",
+            "UEyes_dataset/images/t1.png",
+            "UEyes_dataset/saliency_maps/heatmaps_3s/d1.png",
+            "UEyes_dataset/saliency_maps/heatmaps_3s/m1.png",
+            "UEyes_dataset/saliency_maps/heatmaps_3s/p1.jpg",
+            "UEyes_dataset/saliency_maps/heatmaps_3s/w1.png",
+            "UEyes_dataset/saliency_maps/heatmaps_3s/t1.png",
+        ]
+        csv_text = "\n".join([
+            "Image Name;Category;Block;Train/Test",
+            "d1.png;desktop;0;Train",
+            "m1.png;mobile;0;Train",
+            "p1.jpg;poster;0;Train",
+            "w1.png;web;0;Train",
+            "t1.png;poster;0;Test",
+        ])
+        train_pairs = UEyesStreamSource.pair_zip_entries(names, csv_text, split="Train", window="3s")
+        test_pairs = UEyesStreamSource.pair_zip_entries(names, csv_text, split="Test", window="3s")
+        self.assertEqual([p[0] for p in train_pairs], ["desktop", "mobile", "poster", "web"])
+        self.assertEqual([p[1] for p in test_pairs], ["t1"])
+        self.assertIsNotNone(_make_ssl_context())
 
 
 class TestAuditAndSheet(unittest.TestCase):
