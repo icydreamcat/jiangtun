@@ -1025,12 +1025,30 @@ def run_dataset(args: argparse.Namespace) -> int:
             )
             for layer in spec["layers"]:
                 if layer.get("type") == "text" or "text" in layer:
-                    text_args = {k: v for k, v in layer.items() if k != "type"}
+                    text_args = {
+                        "id": layer["id"],
+                        "x": layer["x"],
+                        "y": layer["y"],
+                        "w": layer["w"],
+                        "h": layer["h"],
+                        "text": layer["text"],
+                        "size": layer.get("size", layer.get("font_size", 16)),
+                        "color": layer.get("color", layer.get("fill", "#FFFFFF")),
+                        "font": layer.get("font", "Arial"),
+                    }
+                    weight = layer.get("weight", layer.get("font_weight"))
+                    if weight in ("bold", 700):
+                        text_args["weight"] = 700
+                    elif isinstance(weight, int):
+                        text_args["weight"] = weight
                     client.call_tool("text_add", text_args)
                 else:
                     client.call_tool("layer_add", layer)
             for eff in spec.get("effects", []):
-                client.call_tool("effect_add", eff)
+                eff_args = dict(eff)
+                if "layer" in eff_args and "layer_id" not in eff_args:
+                    eff_args["layer_id"] = eff_args.pop("layer")
+                client.call_tool("effect_add", eff_args)
             for flt in spec.get("filters", []):
                 client.call_tool("filter_add", flt)
 
