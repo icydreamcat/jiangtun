@@ -51,5 +51,30 @@ class TestBlenderStreamHelpers(unittest.TestCase):
                 load_worlds_config(bad_path)
 
 
+    def test_diegetic_sign_textures_and_color_grades(self) -> None:
+        import random
+        from adapters.blender_stream import (
+            COLOR_GRADES,
+            DIEGETIC_SIGN_KINDS,
+            apply_color_grade,
+            generate_diegetic_sign_texture,
+        )
+
+        rng = random.Random(7)
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind in DIEGETIC_SIGN_KINDS:
+                p = generate_diegetic_sign_texture(Path(tmp) / f"{kind}.png", kind, rng)
+                self.assertTrue(p.is_file())
+                self.assertGreater(p.stat().st_size, 500)
+        plate = np.full((64, 64, 3), [100, 120, 140], dtype=np.uint8)
+        outputs = set()
+        for g in COLOR_GRADES:
+            graded = apply_color_grade(plate, g)
+            self.assertEqual(graded.shape, (64, 64, 3))
+            self.assertEqual(graded.dtype, np.uint8)
+            outputs.add(tuple(int(v) for v in graded[0, 0]))
+        self.assertGreaterEqual(len(outputs), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

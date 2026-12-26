@@ -603,9 +603,18 @@ def load_world(cmd: dict[str, Any]) -> dict[str, Any]:
 
     if cmd.get("assembled"):
         # Pre-assembled multi-asset .blend: keep all terrain, water, walls, and practical lights!
+        base_lights = {}
+        for obj in bpy.data.objects:
+            if obj.type == "LIGHT" and obj.data:
+                base_lights[obj.name] = {
+                    "energy": float(obj.data.energy),
+                    "color": tuple(float(c) for c in obj.data.color),
+                }
         _STATE.update(
             world_name=world_name,
             assembled=True,
+            assembled_regions=list(cmd.get("regions_3d") or []),
+            base_lights=base_lights,
             staged_groups=[],
             stage_center=Vector((0.0, 0.0, 1.5)),
             base_distance=12.0,
@@ -619,6 +628,7 @@ def load_world(cmd: dict[str, Any]) -> dict[str, Any]:
             "assembled": True,
             "gpu": gpu_info,
             "textures": remap_stats,
+            "base_light_count": len(base_lights),
             "load_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
 
@@ -813,6 +823,217 @@ def _project_staged_regions(scene: bpy.types.Scene, cam: bpy.types.Object) -> tu
     return regions, gt
 
 
+def _mutate_assembled_lighting(scene: bpy.types.Scene, lighting: dict[str, Any]) -> None:
+    """Apply non-accumulating sky, light energy/tint, and exposure drift."""
+    if not lighting:
+        return
+    world = scene.world
+    if world and world.use_nodes and world.node_tree:
+        nt = world.node_tree
+        sky = next((n for n in nt.nodes if n.type == "TEX_SKY"), None)
+        if sky is not None:
+            if "sun_elevation_deg" in lighting:
+                sky.sun_elevation = math.radians(max(2.0, min(72.0, float(lighting["sun_elevation_deg"]))))
+            if "sun_rotation_deg" in lighting:
+                sky.sun_rotation = math.radians(float(lighting["sun_rotation_deg"]))
+            if "air_density" in lighting and hasattr(sky, "air_density"):
+                sky.air_density = max(0.5, min(4.0, float(lighting["air_density"])))
+            if "dust_density" in lighting and hasattr(sky, "dust_density"):
+                sky.dust_density = max(0.0, min(5.0, float(lighting["dust_density"])))
+        bg = next((n for n in nt.nodes if n.type == "BACKGROUND"), None)
+        if bg is not None and "bg_strength" in lighting:
+            bg.inputs["Strength"].default_value = max(0.05, float(lighting["bg_strength"]))
+
+    energy_mult = max(0.15, float(lighting.get("light_energy_mult", 1.0)))
+    tint_rgb = lighting.get("light_tint_rgb")
+    tint_mix = max(0.0, min(1.0, float(lighting.get("light_tint_mix", 0.0))))
+    for name, base in _STATE.get("base_lights", {}).items():
+        obj = bpy.data.objects.get(name)
+        if obj is None or obj.type != "LIGHT" or not obj.data:
+            continue
+        obj.data.energy = base["energy"] * energy_mult
+        bc = base["color"]
+        if tint_rgb and len(tint_rgb) == 3 and tint_mix > 0.0:
+            obj.data.color = (
+                bc[0] * (1.0 - tint_mix) + float(tint_rgb[0]) * tint_mix,
+                bc[1] * (1.0 - tint_mix) + float(tint_rgb[1]) * tint_mix,
+                bc[2] * (1.0 - tint_mix) + float(tint_rgb[2]) * tint_mix,
+            )
+        else:
+            obj.data.color = bc
+
+    if "exposure" in lighting:
+        scene.view_settings.exposure = max(-1.2, min(1.2, float(lighting["exposure"])))
+
+
+def _sync_injected_props(
+    scene: bpy.types.Scene,
+    cam: bpy.types.Object,
+    injected_specs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Replace ephemeral 3D Chinese text/icon signboards directly inside the scene."""
+    old = bpy.data.collections.get("INJECTED_PROPS")
+    if old is not None:
+        for obj in list(old.objects):
+            data = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if data and data.users == 0:
+                if hasattr(data, "materials"):
+                    for mat in list(data.materials):
+                        if mat and mat.users == 0:
+                            bpy.data.materials.remove(mat)
+                bpy.data.meshes.remove(data)
+        bpy.data.collections.remove(old)
+
+    if not injected_specs:
+        return []
+
+    prop_col = bpy.data.collections.new("INJECTED_PROPS")
+    scene.collection.children.link(prop_col)
+
+    bpy.context.view_layer.update()
+    cam_mat = cam.matrix_world
+    cam_pos = cam_mat.translation
+    forward = (cam_mat.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+    right = (cam_mat.to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized()
+    up = (cam_mat.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+
+    injected_boxes: list[dict[str, Any]] = []
+    for idx, spec in enumerate(injected_specs):
+        tex_path = str(spec["texture_path"])
+        dist = float(spec.get("distance", 6.0))
+        off_r = float(spec.get("offset_right", 0.0))
+        off_u = float(spec.get("offset_up", 0.0))
+        pw = float(spec.get("width", 2.0))
+        ph = float(spec.get("height", 1.1))
+        yaw_off = math.radians(float(spec.get("yaw_offset_deg", 0.0)))
+        emissive = float(spec.get("emissive", 1.2))
+        driver = str(spec.get("driver", "C"))
+        pid = str(spec.get("id", f"injected_sign_{idx}"))
+
+        center = cam_pos + forward * dist + right * off_r + up * off_u
+
+        # Create thin quad facing camera (+Z local normal points back at camera)
+        bpy.ops.mesh.primitive_plane_add(size=1.0, location=center)
+        plane = bpy.context.active_object
+        plane.name = f"INJ_{pid}"
+        plane.scale = (pw, ph, 1.0)
+        rot_q = (-forward).to_track_quat("Z", "Y")
+        euler = rot_q.to_euler()
+        euler.rotate_axis("Z", yaw_off)
+        plane.rotation_euler = euler
+        for uc in list(plane.users_collection):
+            uc.objects.unlink(plane)
+        prop_col.objects.link(plane)
+
+        # Dark thin bezel backing slightly behind the signboard
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=center + forward * 0.035)
+        frame = bpy.context.active_object
+        frame.name = f"INJ_FRAME_{pid}"
+        frame.scale = (pw + 0.08, ph + 0.08, 0.05)
+        frame.rotation_euler = euler
+        for uc in list(frame.users_collection):
+            uc.objects.unlink(frame)
+        prop_col.objects.link(frame)
+        fmat = bpy.data.materials.new(f"INJ_FMAT_{idx}")
+        fmat.use_nodes = True
+        fbsdf = next(n for n in fmat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        fbsdf.inputs["Base Color"].default_value = (0.04, 0.045, 0.055, 1.0)
+        fbsdf.inputs["Roughness"].default_value = 0.35
+        fbsdf.inputs["Metallic"].default_value = 0.6
+        frame.data.materials.append(fmat)
+
+        # Textured emissive signboard material
+        smat = bpy.data.materials.new(f"INJ_SMAT_{idx}")
+        smat.use_nodes = True
+        nt = smat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        img = bpy.data.images.load(tex_path, check_existing=False)
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        if "Emission Color" in bsdf.inputs:
+            nt.links.new(tex.outputs["Color"], bsdf.inputs["Emission Color"])
+            bsdf.inputs["Emission Strength"].default_value = emissive
+        bsdf.inputs["Roughness"].default_value = 0.25
+        plane.data.materials.append(smat)
+
+        bpy.context.view_layer.update()
+        corners = [plane.matrix_world @ Vector(c) for c in plane.bound_box]
+        injected_boxes.append({
+            "id": pid,
+            "role": "injected_sign",
+            "driver": driver,
+            "corners": corners,
+        })
+    return injected_boxes
+
+
+def _project_assembled_regions(
+    scene: bpy.types.Scene,
+    cam: bpy.types.Object,
+    injected_boxes: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    regions: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = list(injected_boxes)
+    for r3 in _STATE.get("assembled_regions", []):
+        lo = r3.get("aabb_min")
+        hi = r3.get("aabb_max")
+        if not lo or not hi:
+            continue
+        corners = [Vector((x, y, z)) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+        candidates.append({
+            "id": str(r3.get("id", "region")),
+            "role": "scene_asset",
+            "driver": "L",
+            "corners": corners,
+        })
+
+    for item in candidates:
+        us, vs, zs = [], [], []
+        for c in item["corners"]:
+            p = world_to_camera_view(scene, cam, c)
+            if p.z <= 0.1:
+                continue
+            us.append(p.x)
+            vs.append(1.0 - p.y)
+            zs.append(p.z)
+        if len(zs) < 2:
+            continue
+        u0, u1 = max(0.0, min(1.0, min(us))), max(0.0, min(1.0, max(us)))
+        v0, v1 = max(0.0, min(1.0, min(vs))), max(0.0, min(1.0, max(vs)))
+        bw, bh = u1 - u0, v1 - v0
+        if bw < 0.04 or bh < 0.04:
+            continue
+        cx, cy = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+        cent = max(0.15, 1.0 - math.hypot(cx - 0.5, cy - 0.5) * 1.1)
+        avg_z = sum(zs) / len(zs)
+        area = bw * bh
+        role_w = 1.65 if item["role"] == "injected_sign" else 0.92
+        score = cent * min(1.3, math.sqrt(area) * 2.0) * role_w * (10.0 / max(1.5, avg_z))
+        regions.append({
+            "id": item["id"],
+            "role": item["role"],
+            "bbox": [round(u0, 4), round(v0, 4), round(u1, 4), round(v1, 4)],
+            "depth": round(avg_z, 3),
+            "score": round(score, 4),
+            "driver": item["driver"],
+        })
+
+    regions.sort(key=lambda r: r["score"], reverse=True)
+    regions = regions[:8]
+    for rank, reg in enumerate(regions, start=1):
+        reg["rank"] = rank
+    order = [r["id"] for r in regions]
+    gt = {
+        "expected_first": order[0] if order else None,
+        "expected_order": order,
+        "expected_driver": regions[0]["driver"] if regions else "L",
+        "expect_hijack": None,
+    }
+    return regions, gt
+
+
 def render_view(cmd: dict[str, Any]) -> dict[str, Any]:
     scene = bpy.context.scene
     cam = _STATE["camera"] or scene.camera
@@ -823,6 +1044,8 @@ def render_view(cmd: dict[str, Any]) -> dict[str, Any]:
             _aim_at(cam, Vector(cmd["camera_target"]))
         if cmd.get("focal_mm"):
             cam.data.lens = float(cmd["focal_mm"])
+        _mutate_assembled_lighting(scene, cmd.get("lighting") or {})
+        injected_boxes = _sync_injected_props(scene, cam, list(cmd.get("injected_props") or []))
         scene.cycles.samples = max(4, int(cmd.get("samples", 24)))
         res_px = int(cmd.get("resolution", 420))
         scene.render.resolution_x = res_px
@@ -832,16 +1055,18 @@ def render_view(cmd: dict[str, Any]) -> dict[str, Any]:
         bpy.context.view_layer.update()
         t0 = time.perf_counter()
         bpy.ops.render.render(write_still=True)
+        render_ms = (time.perf_counter() - t0) * 1000.0
+        regions_gt, gt = _project_assembled_regions(scene, cam, injected_boxes)
         return {
             "ok": True,
             "world_name": _STATE["world_name"],
             "mood": str(cmd.get("mood", "assembled")),
             "samples": int(scene.cycles.samples),
             "resolution": res_px,
-            "render_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "render_ms": round(render_ms, 1),
             "out_path": str(cmd["out_path"]),
-            "regions_gt": [],
-            "gt": {"expected_first": None, "expected_order": [], "expected_driver": "L", "expect_hijack": None},
+            "regions_gt": regions_gt,
+            "gt": gt,
         }
 
     center = _STATE["stage_center"]
