@@ -1,0 +1,8 @@
+# Jiangtun-Net training & ONNX export dependencies
+# For Windows RTX GPUs, install CUDA PyTorch wheels first, e.g.:
+#   pip install --index-url https://download.pytorch.org/whl/cu124 torch
+torch>=2.5
+numpy>=1.26
+pillow>=10.0
+onnx>=1.16
+onnxruntime>=1.18

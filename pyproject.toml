@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jiangtun"
+version = "0.1.0"
+description = "Jiangtun-Net progressive curriculum trainer, evaluator, and ONNX exporter for JIANGTUN v1 visual perception."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.5",
+    "pillow>=10.0",
+    "onnx>=1.16",
+    "onnxruntime>=1.18",
+]
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+
+[tool.setuptools.packages.find]
+where = ["python"]
