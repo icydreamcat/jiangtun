@@ -75,6 +75,19 @@ class TestBlenderStreamHelpers(unittest.TestCase):
             outputs.add(tuple(int(v) for v in graded[0, 0]))
         self.assertGreaterEqual(len(outputs), 5)
 
+    def test_world_poster_copy_includes_megascenes(self) -> None:
+        from adapters.blender_stream import WORLD_POSTER_COPY
+
+        for key in (
+            "shangrila_mountain_citadel",
+            "gaea_canal_village",
+            "cyber_garage_bay",
+            "neo_shanghai_megacity",
+            "secret_lab_brutalist_bunker",
+        ):
+            self.assertIn(key, WORLD_POSTER_COPY)
+            self.assertEqual(len(WORLD_POSTER_COPY[key]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

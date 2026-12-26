@@ -943,6 +943,17 @@ def _sync_injected_props(
         fbsdf.inputs["Metallic"].default_value = 0.6
         frame.data.materials.append(fmat)
 
+        # Thin metallic mounting post under signboard so it feels physically anchored
+        post_h = max(0.6, min(5.0, center.z - ph * 0.45))
+        if center.z - ph * 0.5 > 0.15 and post_h < 4.5:
+            bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=0.04, depth=post_h, location=(center.x, center.y, center.z - ph * 0.5 - post_h * 0.5))
+            post = bpy.context.active_object
+            post.name = f"INJ_POST_{pid}"
+            for uc in list(post.users_collection):
+                uc.objects.unlink(post)
+            prop_col.objects.link(post)
+            post.data.materials.append(fmat)
+
         # Textured emissive signboard material
         smat = bpy.data.materials.new(f"INJ_SMAT_{idx}")
         smat.use_nodes = True

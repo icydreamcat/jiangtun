@@ -40,6 +40,11 @@ WORLD_POSTER_COPY: dict[str, tuple[str, str, str]] = {
     "gaea_bamboo_sanctuary": ("竹构光境", "BAMBOO SANCTUARY · 2026", "#4ECDC4"),
     "shangrila_mist_temple": ("云顶古刹", "MIST TEMPLE ARCHIVE", "#E8B04B"),
     "supercar_studio": ("极速流线", "CONCEPT COUPE · EDITION 04", "#FF3B30"),
+    "shangrila_mountain_citadel": ("云顶古刹", "SHANGRILA CITADEL · 2026", "#E8B04B"),
+    "gaea_canal_village": ("竹构水乡", "GAEA CANAL VILLAGE · 2026", "#4ECDC4"),
+    "cyber_garage_bay": ("赛博机库", "CYBER GARAGE BAY · 2026", "#FF8A2B"),
+    "neo_shanghai_megacity": ("新上海苍穹", "NEO SHANGHAI MEGACITY", "#00E5FF"),
+    "secret_lab_brutalist_bunker": ("秘密研究坞", "SECRET LAB BUNKER · 05", "#00E5FF"),
 }
 
 
@@ -745,17 +750,30 @@ def run_sequential_scene_training(
         for rec in replay_records:
             rec.setdefault("_base_dir", str(replay_root))
 
+    notan_records: list[dict[str, Any]] = []
+    notan_root = Path(".")
+    notan_arg = getattr(args, "replay_notan_jsonl", None)
+    if notan_arg and Path(notan_arg).is_file():
+        n_path = Path(notan_arg)
+        notan_root = n_path.parent
+        notan_records = jt_train.load_jsonl(n_path)
+        for rec in notan_records:
+            rec.setdefault("_base_dir", str(notan_root))
+
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=1e-4)
-
     steps_per_scene = int(args.steps_per_scene)
+    total_steps = max(1, steps_per_scene * len(manifest))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_steps, eta_min=float(args.lr) * 0.15
+    )
     audit_tiles: list[tuple[str, np.ndarray]] = []
     scene_reports: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     best_loss = float("inf")
     best_path = out_dir / "best.pt"
-    onnx_path = out_dir / "jiangtun-v3-scenes.onnx"
+    onnx_path = out_dir / str(getattr(args, "onnx_name", "jiangtun-v3-scenes.onnx"))
 
     tint_palette = [
         (1.0, 0.84, 0.62),  # warm tungsten
@@ -775,7 +793,7 @@ def run_sequential_scene_training(
                 "regions_3d": wcfg.get("regions_3d", []),
                 "texture_roots": [],
             })
-            print(f"\n[seq] === Entering scene: {scene_name} (load={info['load_ms']:.0f}ms lights={info.get('base_light_count', 0)}) ===")
+            print(f"\n[seq] === Entering scene: {scene_name} (load={info['load_ms']:.0f}ms lights={info.get('base_light_count', 0)}) ===", flush=True)
             cams = list(wcfg.get("cameras") or [])
             audit_indices = {
                 max(1, int(steps_per_scene * q))
@@ -822,7 +840,7 @@ def run_sequential_scene_training(
                             "texture_path": str(tex_file),
                             "distance": round(dist, 2),
                             "offset_right": round(rng.uniform(-dist * 0.28, dist * 0.28), 2),
-                            "offset_up": round(rng.uniform(-dist * 0.14, dist * 0.20), 2),
+                            "offset_up": round(rng.uniform(-dist * 0.12, dist * 0.06), 2),
                             "width": 1.05 if is_vert else round(rng.uniform(1.4, 2.1), 2),
                             "height": 1.95 if is_vert else round(rng.uniform(1.0, 1.45), 2),
                             "yaw_offset_deg": round(rng.uniform(-22.0, 22.0), 1),
@@ -896,11 +914,21 @@ def run_sequential_scene_training(
                     l_r = jt_train.kl_cc_loss(r_out["sal_logits"], r_sal)
                     if r_regs and r_regs[0]:
                         l_r = l_r + 0.4 * jt_train.driver_disentanglement_loss(r_out["driver_maps"], r_drv) + 0.2 * F.mse_loss(r_out["dens_pred"], r_dens)
-                    loss = loss + 0.65 * l_r
-                    replay_val = float(l_r.detach().cpu().item())
+                    loss = loss + 0.50 * l_r
+                    replay_val += float(l_r.detach().cpu().item())
+                if notan_records:
+                    n_sample = [notan_records[rng.randrange(len(notan_records))]]
+                    n_rgb, n_sal, n_drv, n_dens, n_regs = jt_train._load_batch_tensors(n_sample, notan_root, torch, device)
+                    n_out = model(n_rgb)
+                    l_n = jt_train.kl_cc_loss(n_out["sal_logits"], n_sal)
+                    if n_regs and n_regs[0]:
+                        l_n = l_n + 0.4 * jt_train.driver_disentanglement_loss(n_out["driver_maps"], n_drv) + 0.2 * F.mse_loss(n_out["dens_pred"], n_dens)
+                    loss = loss + 0.40 * l_n
+                    replay_val += float(l_n.detach().cpu().item())
 
                 loss.backward()
                 optimizer.step()
+                scheduler.step()
                 lval = float(loss.detach().cpu().item())
                 scene_losses.append(lval)
                 if lval <= best_loss:
@@ -919,7 +947,8 @@ def run_sequential_scene_training(
                 if local_step == 1 or local_step % 6 == 0 or local_step == steps_per_scene:
                     print(
                         f"[{scene_name[:12]:<12} {local_step:02d}/{steps_per_scene:02d}] "
-                        f"grade={grade:<11} inj={len(injected_props)} loss={lval:.4f} render_ms={res['render_ms']:.0f}"
+                        f"grade={grade:<11} inj={len(injected_props)} loss={lval:.4f} render_ms={res['render_ms']:.0f}",
+                        flush=True,
                     )
 
             # Save per-scene checkpoint & evaluate foundation retention before advancing!
@@ -937,7 +966,7 @@ def run_sequential_scene_training(
             if args.eval_color_val and Path(args.eval_color_val).is_file():
                 report["color_val"] = _eval_model_on_jsonl(model, Path(args.eval_color_val), torch, device)
             scene_reports.append(report)
-            print(f"[seq] DONE {scene_name}: mean_loss={report['mean_loss']} notan={report.get('notan_val')} color={report.get('color_val')}")
+            print(f"[seq] DONE {scene_name}: mean_loss={report['mean_loss']} notan={report.get('notan_val')} color={report.get('color_val')}", flush=True)
 
     # Export final model from end of sequential curriculum
     _export_onnx_v2(model, onnx_path, torch)
@@ -988,7 +1017,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--poster-overlay-prob", type=float, default=0.35)
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--replay-jsonl", type=str, default=None)
+    parser.add_argument("--replay-notan-jsonl", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default="out/jiangtun_optix")
+    parser.add_argument("--onnx-name", type=str, default="jiangtun-v3-scenes.onnx")
     parser.add_argument("--lr", type=float, default=8e-5)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
