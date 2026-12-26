@@ -39,6 +39,13 @@ from adapters.master_scenes import (  # noqa: E402
     generate_correlated_drift,
     generate_counterfactual_pair,
 )
+from adapters.stage4_worlds import (  # noqa: E402
+    ARCHETYPE_CAMERAS,
+    ARCHETYPE_MOODS,
+    STAGE4_ARCHETYPES,
+    build_archetype_scene,
+    sample_archetype_view,
+)
 from adapters.ude_synth import McpClient  # noqa: E402
 
 BENCHMARK_PROFILES: tuple[tuple[str, str], ...] = (
@@ -370,19 +377,55 @@ def run_stream_training(args: argparse.Namespace, ude_bin: Path) -> dict[str, An
     best_loss = float("inf")
 
     steps = int(args.stream_steps)
-    with UdeStreamRenderer(ude_bin) as renderer:
+    stage4_ratio = max(0.0, min(1.0, float(getattr(args, "stage4_ratio", 0.0))))
+    raw_archs = str(getattr(args, "stage4_archetypes", "all")).strip()
+    if not raw_archs or raw_archs.lower() == "all":
+        stage4_pool = STAGE4_ARCHETYPES
+    else:
+        stage4_pool = tuple(a.strip() for a in raw_archs.split(",") if a.strip())
+
+    with tempfile.TemporaryDirectory(prefix="jiangtun_s4_tex_") as tex_tmp, UdeStreamRenderer(ude_bin) as renderer:
         for step in range(1, steps + 1):
             model.train()
-            kind = COUNTERFACTUAL_KINDS[(step - 1) % len(COUNTERFACTUAL_KINDS)]
-            base_fn = build_tech_3d_poster if (step % 2 == 1) else build_cinematic_vertical_cn
-            pair = generate_counterfactual_pair(
-                kind=kind,
-                base_scene_fn=base_fn,
-                size=int(args.resolution),
-                mode=args.render_mode,
-                quality=args.render_quality,
-                pair_idx=step,
-            )
+            if stage4_ratio > 0.0 and rng.random() < stage4_ratio:
+                spec_a = sample_archetype_view(
+                    tex_tmp,
+                    rng,
+                    archetypes=stage4_pool,
+                    size=int(args.resolution),
+                    mode=args.render_mode,
+                    quality=args.render_quality,
+                    jitter=0.14,
+                )
+                arch = spec_a["meta"]["archetype"]
+                cam = spec_a["meta"]["camera_preset"]
+                mood_a = spec_a["meta"]["mood"]
+                alt_moods = [m for m in ARCHETYPE_MOODS[arch] if m != mood_a]
+                mood_b = rng.choice(alt_moods) if alt_moods else mood_a
+                spec_b = build_archetype_scene(
+                    arch,
+                    camera_preset=cam,
+                    mood=mood_b,
+                    texture_dir=tex_tmp,
+                    size=int(args.resolution),
+                    mode=args.render_mode,
+                    quality=args.render_quality,
+                    seed=rng.randint(1, 999999),
+                    jitter=0.10,
+                )
+                pair = {"a": spec_a, "b": spec_b, "expected_shift": "shift"}
+                kind = f"stage4:{arch}:{cam}"
+            else:
+                kind = COUNTERFACTUAL_KINDS[(step - 1) % len(COUNTERFACTUAL_KINDS)]
+                base_fn = build_tech_3d_poster if (step % 2 == 1) else build_cinematic_vertical_cn
+                pair = generate_counterfactual_pair(
+                    kind=kind,
+                    base_scene_fn=base_fn,
+                    size=int(args.resolution),
+                    mode=args.render_mode,
+                    quality=args.render_quality,
+                    pair_idx=step,
+                )
 
             rgb_a_np, ms_a = renderer.render_scene(pair["a"])
             rgb_b_np, ms_b = renderer.render_scene(pair["b"])
@@ -483,12 +526,138 @@ def run_stream_training(args: argparse.Namespace, ude_bin: Path) -> dict[str, An
     return summary
 
 
+def run_stage4_benchmark(
+    ude_bin: Path,
+    runs: int = 4,
+    json_out: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Benchmark all Stage 4 multi-archetype worlds across object counts and resolutions."""
+    rows: list[dict[str, Any]] = []
+    profiles: tuple[tuple[str, str], ...] = (("raytrace", "draft"), ("pathtrace", "draft"))
+    header = (
+        f"{'archetype':<20} {'objs':>4} {'tex':>3} {'mode/quality':<16} {'res':>4} "
+        f"{'mean_ms':>8} {'median_ms':>9} {'min_ms':>8} {'max_ms':>8}"
+    )
+    print(header)
+    print("-" * len(header))
+
+    with tempfile.TemporaryDirectory(prefix="jiangtun_s4_bench_") as tex_tmp, UdeStreamRenderer(ude_bin) as renderer:
+        for arch in STAGE4_ARCHETYPES:
+            for res in BENCHMARK_RESOLUTIONS:
+                for mode, quality in profiles:
+                    spec = build_archetype_scene(
+                        arch,
+                        texture_dir=tex_tmp,
+                        size=res,
+                        mode=mode,
+                        quality=quality,
+                        seed=42,
+                    )
+                    timings: list[float] = []
+                    for _ in range(runs):
+                        _, elapsed_ms = renderer.render_scene(spec)
+                        timings.append(elapsed_ms)
+                    row = {
+                        "archetype": arch,
+                        "objs": int(spec["meta"]["object_count"]),
+                        "tex": int(spec["meta"]["material_graph_count"]),
+                        "mode": mode,
+                        "quality": quality,
+                        "res": res,
+                        "runs": runs,
+                        "mean_ms": round(statistics.mean(timings), 2),
+                        "median_ms": round(statistics.median(timings), 2),
+                        "min_ms": round(min(timings), 2),
+                        "max_ms": round(max(timings), 2),
+                    }
+                    rows.append(row)
+                    print(
+                        f"{arch:<20} {row['objs']:>4} {row['tex']:>3} "
+                        f"{mode + '/' + quality:<16} {res:>4} "
+                        f"{row['mean_ms']:>8.2f} {row['median_ms']:>9.2f} "
+                        f"{row['min_ms']:>8.2f} {row['max_ms']:>8.2f}"
+                    )
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    return rows
+
+
+def render_stage4_previews(
+    ude_bin: Path,
+    out_dir: Path,
+    tile: int = 400,
+    mode: str = "raytrace",
+    quality: str = "draft",
+) -> list[Path]:
+    """Render contact sheets for all 3 Stage 4 archetypes cycling across moods."""
+    from PIL import Image, ImageDraw
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    layouts = {
+        "cozy_studio_room": (4, 2, "cozy_studio_room_8views.png"),
+        "gallery_exhibition": (3, 2, "gallery_exhibition_6views.png"),
+        "night_street_kiosk": (3, 2, "night_street_kiosk_6views.png"),
+    }
+
+    with tempfile.TemporaryDirectory(prefix="jiangtun_s4_prev_") as tex_tmp, UdeStreamRenderer(ude_bin) as renderer:
+        for arch in STAGE4_ARCHETYPES:
+            cols, rows, filename = layouts[arch]
+            cameras = list(ARCHETYPE_CAMERAS[arch].keys())
+            moods = list(ARCHETYPE_MOODS[arch].keys())
+            label_h = 26
+            sheet = Image.new("RGB", (cols * tile, rows * (tile + label_h)), (16, 18, 24))
+            draw = ImageDraw.Draw(sheet)
+
+            for idx, cam in enumerate(cameras[: cols * rows]):
+                mood = moods[idx % len(moods)]
+                spec = build_archetype_scene(
+                    arch,
+                    camera_preset=cam,
+                    mood=mood,
+                    texture_dir=tex_tmp,
+                    size=tile,
+                    mode=mode,
+                    quality=quality,
+                    seed=42,
+                )
+                rgb, elapsed_ms = renderer.render_scene(spec)
+                tile_img = Image.fromarray(rgb, mode="RGB")
+                if tile_img.size != (tile, tile):
+                    tile_img = tile_img.resize((tile, tile), Image.BILINEAR)
+                c = idx % cols
+                r = idx // cols
+                ox = c * tile
+                oy = r * (tile + label_h)
+                sheet.paste(tile_img, (ox, oy))
+                draw.rectangle([ox, oy + tile, ox + tile, oy + tile + label_h], fill=(22, 26, 34))
+                top1 = spec["gt"].get("expected_first") or "none"
+                draw.text(
+                    (ox + 6, oy + tile + 6),
+                    f"{cam} | {mood} | top1:{top1} ({elapsed_ms:.0f}ms)",
+                    fill=(224, 230, 240),
+                )
+
+            out_path = out_dir / filename
+            sheet.save(out_path)
+            written.append(out_path)
+            print(f"Wrote Stage 4 preview: {out_path}")
+
+    return written
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Zero-disk persistent UDE 3D benchmark, preview sheet, and live stream trainer"
     )
     parser.add_argument("--ude-bin", type=str, default=None, help="Path to ude executable (or UDE_BIN env)")
     parser.add_argument("--benchmark-3d", action="store_true", help="Run 3D render benchmark matrix")
+    parser.add_argument("--stage4-benchmark", action="store_true", help="Run Stage 4 multi-archetype stress benchmark")
+    parser.add_argument("--stage4-preview-dir", type=str, default=None, help="Output directory for Stage 4 contact sheets")
+    parser.add_argument("--stage4-ratio", type=float, default=0.0, help="Fraction of stream steps sampled from Stage 4")
+    parser.add_argument("--stage4-archetypes", type=str, default="all", help="Comma-separated Stage 4 archetypes or 'all'")
     parser.add_argument("--json-out", type=str, default=None, help="Optional JSON output path for benchmark results")
     parser.add_argument("--preview-sheet", type=str, default=None, help="Output path for 4x4 preview sheet PNG")
     parser.add_argument("--stream-steps", type=int, default=0, help="Number of live zero-disk training steps")
@@ -507,15 +676,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    did_work = bool(args.benchmark_3d or args.preview_sheet or args.stream_steps > 0)
+    did_work = bool(
+        args.benchmark_3d
+        or args.stage4_benchmark
+        or args.stage4_preview_dir
+        or args.preview_sheet
+        or args.stream_steps > 0
+    )
     if not did_work:
-        parser.error("Specify at least one of --benchmark-3d, --preview-sheet, or --stream-steps <N>")
+        parser.error(
+            "Specify at least one of --benchmark-3d, --stage4-benchmark, "
+            "--stage4-preview-dir, --preview-sheet, or --stream-steps <N>"
+        )
 
     ude_bin = resolve_ude_bin(args.ude_bin)
 
     if args.benchmark_3d:
         json_out = Path(args.json_out) if args.json_out else None
         run_benchmark_3d(ude_bin=ude_bin, runs=BENCHMARK_RUNS, json_out=json_out)
+
+    if args.stage4_benchmark:
+        json_out = Path(args.json_out) if args.json_out else None
+        run_stage4_benchmark(ude_bin=ude_bin, runs=4, json_out=json_out)
+
+    if args.stage4_preview_dir:
+        render_stage4_previews(
+            ude_bin=ude_bin,
+            out_dir=Path(args.stage4_preview_dir),
+            tile=400,
+            mode=args.render_mode if args.render_mode != "raster" else "raytrace",
+            quality=args.render_quality,
+        )
 
     if args.preview_sheet:
         sheet_path = render_preview_sheet(
