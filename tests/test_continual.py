@@ -19,6 +19,7 @@ for _p in (str(_ROOT), str(_PY_DIR)):
 
 from adapters.stream_sources import (  # noqa: E402
     Imp1kStreamSource,
+    PkuPosterStreamSource,
     UEyesStreamSource,
     _extract_zip_member_direct,
     _make_ssl_context,
@@ -115,6 +116,25 @@ class TestUEyesPairZipEntries(unittest.TestCase):
             out_d = _extract_zip_member_direct("https://example/x.zip", len(blob), zf.getinfo("a/deflated.bin"))
         self.assertEqual(out_s, payload_s)
         self.assertEqual(out_d, payload_d)
+
+    def test_ueyes_horizon_indexing_and_pku_heatmap_synthesis(self) -> None:
+        names = [
+            "UEyes_dataset/saliency_maps/heatmaps_1s/abc123.png",
+            "UEyes_dataset/saliency_maps/heatmaps_7s/abc123.jpg",
+            "__MACOSX/UEyes_dataset/saliency_maps/heatmaps_1s/._abc123.png",
+        ]
+        idx_1s = UEyesStreamSource._index_horizon_maps(names, "1s")
+        idx_7s = UEyesStreamSource._index_horizon_maps(names, "7s")
+        self.assertIn("abc123", idx_1s)
+        self.assertIn("abc123", idx_7s)
+
+        pfpn = np.zeros((100, 80), dtype=np.float32)
+        pfpn[60:90, 20:60] = 0.8
+        ann = {"cls_elem": [0, 1], "box_elem": [[10, 10, 70, 30], [50, 70, 75, 90]]}
+        fused = PkuPosterStreamSource.synthesize_poster_heatmap(pfpn, ann, (80, 100))
+        self.assertEqual(fused.shape, (100, 80))
+        self.assertEqual(fused.dtype, np.uint8)
+        self.assertGreater(int(fused[20, 40]), 50)
 
 
 class TestAuditAndSheet(unittest.TestCase):

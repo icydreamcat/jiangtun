@@ -41,6 +41,7 @@ from PIL import Image, ImageDraw
 DEFAULT_USER_AGENT = "jiangtun/0.1"
 DEFAULT_IMP1K_URL = "https://predimportance.mit.edu/data/imp1k.zip"
 DEFAULT_UEYES_URL = "https://zenodo.org/api/records/8010312/files/UEyes_dataset.zip/content"
+DEFAULT_PKU_POSTER_API = "https://datasets-server.huggingface.co/rows"
 DEFAULT_SALICON_REPO = "TPagent/salicon"
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"', re.IGNORECASE)
@@ -86,7 +87,10 @@ def _urlopen_with_retry(
             if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429):
                 raise
             if attempt + 1 < retries:
-                time.sleep(0.6 * (2**attempt))
+                if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                    time.sleep(1.5 * (2**attempt))
+                else:
+                    time.sleep(0.6 * (2**attempt))
     assert last_exc is not None
     raise last_exc
 
@@ -114,7 +118,10 @@ def _fetch_bytes_with_retry(
             if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429):
                 raise
             if attempt + 1 < retries:
-                time.sleep(0.6 * (2**attempt))
+                if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                    time.sleep(1.5 * (2**attempt))
+                else:
+                    time.sleep(0.6 * (2**attempt))
     assert last_exc is not None
     raise last_exc
 
@@ -493,19 +500,36 @@ class UEyesStreamSource:
         *,
         split: str = "Train",
         window: str = "3s",
-        timeout: float = 18.0,
-        retries: int = 3,
-        max_workers: int = 8,
+        multi_horizon: bool = False,
+        timeout: float = 20.0,
+        retries: int = 4,
+        max_workers: int = 4,
     ) -> None:
         self.url = url
         self.split = split
         self.window = window
+        self.multi_horizon = bool(multi_horizon)
         self.timeout = timeout
         self.retries = retries
         self.max_workers = max(1, int(max_workers))
         self._remote: HttpRangeFile | None = None
         self._zf: zipfile.ZipFile | None = None
         self._cached_pairs: list[tuple[str, str, str, str]] | None = None
+        self._horizon_maps: dict[str, dict[str, str]] = {"1s": {}, "7s": {}}
+
+    @staticmethod
+    def _index_horizon_maps(names: list[str], window: str) -> dict[str, str]:
+        prefix = f"ueyes_dataset/saliency_maps/heatmaps_{window.lower()}/"
+        out: dict[str, str] = {}
+        for raw_name in names:
+            norm = raw_name.replace("\\", "/")
+            if norm.endswith("/") or norm.startswith("__MACOSX/"):
+                continue
+            if norm.lower().startswith(prefix):
+                fname = Path(norm).name
+                if fname and not fname.startswith(".") and Path(fname).suffix.lower() in _IMAGE_EXTS:
+                    out[Path(fname).stem.lower()] = raw_name
+        return out
 
     @staticmethod
     def pair_zip_entries(
@@ -575,10 +599,16 @@ class UEyesStreamSource:
         if self._zf is None or self._cached_pairs is None:
             self._remote = HttpRangeFile(self.url, timeout=self.timeout, retries=self.retries)
             self._zf = zipfile.ZipFile(self._remote, "r")
+            all_names = self._zf.namelist()
             csv_text = self._zf.read("UEyes_dataset/image_types.csv").decode("utf-8", errors="ignore")
             self._cached_pairs = self.pair_zip_entries(
-                self._zf.namelist(), csv_text, split=self.split, window=self.window
+                all_names, csv_text, split=self.split, window=self.window
             )
+            if self.multi_horizon:
+                self._horizon_maps = {
+                    "1s": self._index_horizon_maps(all_names, "1s"),
+                    "7s": self._index_horizon_maps(all_names, "7s"),
+                }
         return self._zf, self._cached_pairs
 
     def close(self) -> None:
@@ -602,23 +632,36 @@ class UEyesStreamSource:
         assert self._remote is not None
         total_size = self._remote.size
         selected = pairs[max(0, offset) : max(0, offset) + max(0, count)]
-        tasks: list[tuple[int, str, str, Path, Path, zipfile.ZipInfo, zipfile.ZipInfo]] = []
+        tasks: list[tuple[int, str, str, Path, Path, zipfile.ZipInfo, zipfile.ZipInfo, zipfile.ZipInfo | None, Path | None, zipfile.ZipInfo | None, Path | None]] = []
         for idx, (cat, stem, img_member, map_member) in enumerate(selected):
             img_ext = Path(img_member).suffix.lower()
             map_ext = Path(map_member).suffix.lower()
             rec_id = f"{cat}_{stem}"
             img_out = img_dir / f"{rec_id}{img_ext}"
             map_out = map_dir / f"{rec_id}{map_ext}"
-            tasks.append((idx, cat, rec_id, img_out, map_out, zf.getinfo(img_member), zf.getinfo(map_member)))
+            zi_1s: zipfile.ZipInfo | None = None
+            out_1s: Path | None = None
+            zi_7s: zipfile.ZipInfo | None = None
+            out_7s: Path | None = None
+            if self.multi_horizon:
+                m1 = self._horizon_maps.get("1s", {}).get(stem.lower())
+                if m1:
+                    zi_1s = zf.getinfo(m1)
+                    out_1s = map_dir / f"{rec_id}_1s{Path(m1).suffix.lower()}"
+                m7 = self._horizon_maps.get("7s", {}).get(stem.lower())
+                if m7:
+                    zi_7s = zf.getinfo(m7)
+                    out_7s = map_dir / f"{rec_id}_7s{Path(m7).suffix.lower()}"
+            tasks.append((idx, cat, rec_id, img_out, map_out, zf.getinfo(img_member), zf.getinfo(map_member), zi_1s, out_1s, zi_7s, out_7s))
 
-        def _dl_pair(item: tuple[int, str, str, Path, Path, zipfile.ZipInfo, zipfile.ZipInfo]) -> tuple[int, dict[str, Any] | None]:
-            idx, cat, rec_id, img_out, map_out, zi_img, zi_map = item
+        def _dl_pair(item: Any) -> tuple[int, dict[str, Any] | None]:
+            idx, cat, rec_id, img_out, map_out, zi_img, zi_map, zi_1s, out_1s, zi_7s, out_7s = item
             try:
                 img_bytes = _extract_zip_member_direct(self.url, total_size, zi_img, timeout=self.timeout, retries=self.retries)
                 map_bytes = _extract_zip_member_direct(self.url, total_size, zi_map, timeout=self.timeout, retries=self.retries)
                 img_out.write_bytes(img_bytes)
                 map_out.write_bytes(map_bytes)
-                return idx, {
+                rec: dict[str, Any] = {
                     "id": rec_id,
                     "family": f"ueyes_{cat}",
                     "stage": "real",
@@ -627,15 +670,185 @@ class UEyesStreamSource:
                     "regions_gt": [],
                     "_base_dir": str(out_dir),
                 }
+                if zi_1s is not None and out_1s is not None:
+                    b1 = _extract_zip_member_direct(self.url, total_size, zi_1s, timeout=self.timeout, retries=self.retries)
+                    out_1s.write_bytes(b1)
+                    rec["target_sal_1s_path"] = out_1s.relative_to(out_dir).as_posix()
+                if zi_7s is not None and out_7s is not None:
+                    b7 = _extract_zip_member_direct(self.url, total_size, zi_7s, timeout=self.timeout, retries=self.retries)
+                    out_7s.write_bytes(b7)
+                    rec["target_sal_7s_path"] = out_7s.relative_to(out_dir).as_posix()
+                return idx, rec
             except Exception as exc:
                 print(f"[ueyes] skipping {rec_id}: {exc}", flush=True)
                 img_out.unlink(missing_ok=True)
                 map_out.unlink(missing_ok=True)
+                if out_1s is not None:
+                    out_1s.unlink(missing_ok=True)
+                if out_7s is not None:
+                    out_7s.unlink(missing_ok=True)
                 return idx, None
 
         results: list[tuple[int, dict[str, Any] | None]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             for res in pool.map(_dl_pair, tasks):
+                results.append(res)
+        results.sort(key=lambda pair: pair[0])
+        return [rec for _, rec in results if rec is not None]
+
+
+class PkuPosterStreamSource:
+    """Streams real Chinese commercial posters from HuggingFace ``PKU-PosterLayout``."""
+
+    def __init__(
+        self,
+        dataset: str = "creative-graphic-design/PKU-PosterLayout",
+        split: str = "train",
+        *,
+        timeout: float = 20.0,
+        retries: int = 4,
+        max_workers: int = 4,
+    ) -> None:
+        self.dataset = dataset
+        self.split = split
+        self.timeout = timeout
+        self.retries = retries
+        self.max_workers = max(1, int(max_workers))
+
+    def close(self) -> None:
+        pass
+
+    @staticmethod
+    def synthesize_poster_heatmap(
+        pfpn_sal: np.ndarray,
+        annotations: dict[str, Any] | None,
+        img_wh: tuple[int, int],
+    ) -> np.ndarray:
+        """Fuse ``0.55 * pfpn_sal + 0.45 * soft_gaussian_boxes(Text + Logo)`` into uint8 [0..255]."""
+        w, h = max(1, int(img_wh[0])), max(1, int(img_wh[1]))
+        sal = np.maximum(np.asarray(pfpn_sal, dtype=np.float32), 0.0)
+        if sal.shape != (h, w):
+            sal = np.asarray(Image.fromarray(sal, mode="F").resize((w, h), Image.BILINEAR), dtype=np.float32)
+        s_mx = float(sal.max())
+        if s_mx > 1e-6:
+            sal = sal / s_mx
+
+        box_map = np.zeros((h, w), dtype=np.float32)
+        ann = annotations or {}
+        classes = list(ann.get("cls_elem") or [])
+        boxes = list(ann.get("box_elem") or [])
+        if classes and boxes:
+            # Build soft Gaussian blobs on a compact grid for speed, then upsample
+            gh = max(16, min(96, h // 4))
+            gw = max(16, min(96, w // 4))
+            yy, xx = np.mgrid[0:gh, 0:gw].astype(np.float32)
+            blob = np.zeros((gh, gw), dtype=np.float32)
+            for cls_id, box in zip(classes, boxes):
+                if len(box) != 4:
+                    continue
+                # cls 0=Text, 1=Logo, 2=Underlay (give Text/Logo primary visual weight)
+                weight = 1.0 if int(cls_id) == 0 else (0.9 if int(cls_id) == 1 else 0.35)
+                x1, y1, x2, y2 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                cx = ((x1 + x2) * 0.5) * gw / float(w)
+                cy = ((y1 + y2) * 0.5) * gh / float(h)
+                sx = max(1.5, ((x2 - x1) * 0.36) * gw / float(w))
+                sy = max(1.5, ((y2 - y1) * 0.36) * gh / float(h))
+                g = np.exp(-0.5 * (((xx - cx) / sx) ** 2 + ((yy - cy) / sy) ** 2))
+                blob = np.maximum(blob, g * weight)
+            b_mx = float(blob.max())
+            if b_mx > 1e-6:
+                blob = blob / b_mx
+                box_map = np.asarray(
+                    Image.fromarray(blob.astype(np.float32), mode="F").resize((w, h), Image.BILINEAR),
+                    dtype=np.float32,
+                )
+
+        if float(box_map.max()) > 1e-6:
+            fused = 0.55 * sal + 0.45 * box_map
+        else:
+            fused = sal
+        f_mx = float(fused.max())
+        if f_mx > 1e-6:
+            fused = fused / f_mx
+        return np.clip(fused * 255.0, 0.0, 255.0).astype(np.uint8)
+
+    def fetch_chunk(self, offset: int, count: int, out_dir: Path) -> list[dict[str, Any]]:
+        out_dir = Path(out_dir)
+        img_dir = out_dir / "pku_imgs"
+        map_dir = out_dir / "pku_maps"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        map_dir.mkdir(parents=True, exist_ok=True)
+
+        rows: list[tuple[int, dict[str, Any]]] = []
+        remaining = max(0, int(count))
+        cur_off = max(0, int(offset))
+        ds_enc = urllib.parse.quote(self.dataset, safe="")
+        while remaining > 0:
+            take = min(100, remaining)
+            url = (
+                f"{DEFAULT_PKU_POSTER_API}?dataset={ds_enc}"
+                f"&config=default&split={self.split}&offset={cur_off}&length={take}"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
+            payload = json.loads(_fetch_bytes_with_retry(req, timeout=self.timeout, retries=self.retries).decode("utf-8"))
+            batch_rows = payload.get("rows") or []
+            if not batch_rows:
+                break
+            for item in batch_rows:
+                rows.append((int(item.get("row_idx", cur_off)), item.get("row") or {}))
+            cur_off += len(batch_rows)
+            remaining -= len(batch_rows)
+            if len(batch_rows) < take:
+                break
+
+        def _dl_row(item: tuple[int, dict[str, Any]]) -> tuple[int, dict[str, Any] | None]:
+            row_idx, row = item
+            try:
+                img_info = row.get("original_poster") or {}
+                sal_info = row.get("pfpn_saliency_map") or row.get("basnet_saliency_map") or {}
+                img_url = img_info.get("src")
+                sal_url = sal_info.get("src")
+                if not img_url or not sal_url:
+                    return row_idx, None
+                img_bytes = _fetch_bytes_with_retry(
+                    urllib.request.Request(img_url, headers={"User-Agent": DEFAULT_USER_AGENT}),
+                    timeout=self.timeout,
+                    retries=self.retries,
+                )
+                sal_bytes = _fetch_bytes_with_retry(
+                    urllib.request.Request(sal_url, headers={"User-Agent": DEFAULT_USER_AGENT}),
+                    timeout=self.timeout,
+                    retries=self.retries,
+                )
+                rec_id = f"pku_{row_idx:05d}"
+                img_out = img_dir / f"{rec_id}.jpg"
+                map_out = map_dir / f"{rec_id}.png"
+                with Image.open(io.BytesIO(img_bytes)) as pim:
+                    rgb = pim.convert("RGB")
+                    rgb.save(img_out, format="JPEG", quality=92)
+                    wh = rgb.size
+                with Image.open(io.BytesIO(sal_bytes)) as sim:
+                    pfpn_arr = np.asarray(sim.convert("L"), dtype=np.float32) / 255.0
+                fused_u8 = self.synthesize_poster_heatmap(pfpn_arr, row.get("annotations"), wh)
+                Image.fromarray(fused_u8, mode="L").save(map_out)
+                return row_idx, {
+                    "id": rec_id,
+                    "family": "pku_cn_poster",
+                    "stage": "real",
+                    "image_path": img_out.relative_to(out_dir).as_posix(),
+                    "target_sal_path": map_out.relative_to(out_dir).as_posix(),
+                    "regions_gt": [],
+                    "_base_dir": str(out_dir),
+                }
+            except Exception as exc:
+                print(f"[pku] skipping row {row_idx}: {exc}", flush=True)
+                return row_idx, None
+
+        results: list[tuple[int, dict[str, Any] | None]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            for res in pool.map(_dl_row, rows):
                 results.append(res)
         results.sort(key=lambda pair: pair[0])
         return [rec for _, rec in results if rec is not None]

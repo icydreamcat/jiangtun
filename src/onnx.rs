@@ -26,7 +26,9 @@ const ORT_ARENA_ALLOCATOR: c_int = 0;
 const ORT_MEM_TYPE_DEFAULT: c_int = 0;
 const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: c_int = 1;
 
-const INPUT_SIZE: usize = 256;
+const LEGACY_INPUT_SIZE: usize = 256;
+const V2_INPUT_SIZE: usize = 384;
+const LETTERBOX_PAD_VALUE: f32 = 20.0 / 255.0;
 const INPUT_CHANNELS: usize = 3;
 const SAL_GRID: usize = 32;
 const DRIVER_CHANNELS: usize = 4;
@@ -252,6 +254,8 @@ impl Drop for OrtSessionInner {
 /// ONNX Runtime perception backend (`jiangtun-onnx-v1`).
 pub struct OnnxPerceptionBackend {
     inner: Mutex<OrtSessionInner>,
+    input_size: usize,
+    use_letterbox: bool,
 }
 
 #[cfg(windows)]
@@ -363,9 +367,19 @@ impl OnnxPerceptionBackend {
             inner.fns.check_status(st, "CreateSession")?;
         }
 
-        Ok(Self {
+        // Auto-probe input spatial size once at load time: prefer 384x384 letterbox (v2 Pro),
+        // fall back cleanly to 256x256 (legacy v1-v7 models).
+        let mut backend = Self {
             inner: Mutex::new(inner),
-        })
+            input_size: V2_INPUT_SIZE,
+            use_letterbox: true,
+        };
+        let mut probe_384 = vec![0.0f32; INPUT_CHANNELS * V2_INPUT_SIZE * V2_INPUT_SIZE];
+        if backend.run_inference(&mut probe_384).is_err() {
+            backend.input_size = LEGACY_INPUT_SIZE;
+            backend.use_letterbox = false;
+        }
+        Ok(backend)
     }
 
     /// Discover the ONNX model and runtime library from env vars or workspace paths.
@@ -391,7 +405,12 @@ impl OnnxPerceptionBackend {
             .lock()
             .map_err(|_| PerceptionError("onnxruntime session mutex poisoned".to_string()))?;
 
-        let input_shape: [i64; 4] = [1, INPUT_CHANNELS as i64, INPUT_SIZE as i64, INPUT_SIZE as i64];
+        let input_shape: [i64; 4] = [
+            1,
+            INPUT_CHANNELS as i64,
+            self.input_size as i64,
+            self.input_size as i64,
+        ];
         let input_bytes = std::mem::size_of_val(rgb_nchw);
 
         let mut input_tensor: *mut OrtValue = ptr::null_mut();
@@ -545,8 +564,8 @@ fn find_dll_candidates(workspace: Option<&Path>, model_path: &Path) -> Vec<PathB
     out
 }
 
-/// Bilinearly resample `rgba` (`width x height`) to `256x256` RGB NCHW `f32` in `[0.0, 1.0]`.
-fn resample_rgba_to_nchw_f32(rgba: &[u8], width: u32, height: u32) -> Result<Vec<f32>> {
+/// Bilinearly resample `rgba` (`width x height`) to `target_size x target_size` RGB NCHW `f32`.
+fn resample_rgba_to_nchw_f32(rgba: &[u8], width: u32, height: u32, target_size: usize) -> Result<Vec<f32>> {
     if width == 0 || height == 0 {
         return Err(PerceptionError(
             "perception input frame must have non-zero width and height".to_string(),
@@ -565,7 +584,7 @@ fn resample_rgba_to_nchw_f32(rgba: &[u8], width: u32, height: u32) -> Result<Vec
 
     let sw = width as usize;
     let sh = height as usize;
-    let plane = INPUT_SIZE * INPUT_SIZE;
+    let plane = target_size * target_size;
     let mut out = vec![0.0f32; INPUT_CHANNELS * plane];
 
     let sample_px = |x: usize, y: usize| -> [f32; 3] {
@@ -578,21 +597,21 @@ fn resample_rgba_to_nchw_f32(rgba: &[u8], width: u32, height: u32) -> Result<Vec
         ]
     };
 
-    for dy in 0..INPUT_SIZE {
+    for dy in 0..target_size {
         let fy = if sh == 1 {
             0.0
         } else {
-            ((dy as f32 + 0.5) * sh as f32 / INPUT_SIZE as f32 - 0.5).clamp(0.0, (sh - 1) as f32)
+            ((dy as f32 + 0.5) * sh as f32 / target_size as f32 - 0.5).clamp(0.0, (sh - 1) as f32)
         };
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let wy = fy - y0 as f32;
 
-        for dx in 0..INPUT_SIZE {
+        for dx in 0..target_size {
             let fx = if sw == 1 {
                 0.0
             } else {
-                ((dx as f32 + 0.5) * sw as f32 / INPUT_SIZE as f32 - 0.5)
+                ((dx as f32 + 0.5) * sw as f32 / target_size as f32 - 0.5)
                     .clamp(0.0, (sw - 1) as f32)
             };
             let x0 = fx.floor() as usize;
@@ -604,7 +623,7 @@ fn resample_rgba_to_nchw_f32(rgba: &[u8], width: u32, height: u32) -> Result<Vec
             let p01 = sample_px(x0, y1);
             let p11 = sample_px(x1, y1);
 
-            let dst = dy * INPUT_SIZE + dx;
+            let dst = dy * target_size + dx;
             for c in 0..3 {
                 let top = p00[c] * (1.0 - wx) + p10[c] * wx;
                 let bot = p01[c] * (1.0 - wx) + p11[c] * wx;
@@ -614,6 +633,128 @@ fn resample_rgba_to_nchw_f32(rgba: &[u8], width: u32, height: u32) -> Result<Vec
     }
 
     Ok(out)
+}
+
+/// Aspect-preserving letterbox resample into `target_size x target_size` RGB NCHW `f32`.
+/// Returns `(rgb_nchw, [ox_norm, oy_norm, nw_norm, nh_norm])`.
+fn resample_rgba_letterbox_to_nchw_f32(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    target_size: usize,
+) -> Result<(Vec<f32>, [f32; 4])> {
+    if width == 0 || height == 0 {
+        return Err(PerceptionError(
+            "perception input frame must have non-zero width and height".to_string(),
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| PerceptionError("frame byte size overflow".to_string()))?;
+    if rgba.len() < expected {
+        return Err(PerceptionError(format!(
+            "perception rgba buffer too short: got {}, expected at least {expected}",
+            rgba.len()
+        )));
+    }
+
+    let sw = width as usize;
+    let sh = height as usize;
+    let scale = (target_size as f32 / sw as f32).min(target_size as f32 / sh as f32);
+    let nw = ((sw as f32 * scale).round() as usize).clamp(1, target_size);
+    let nh = ((sh as f32 * scale).round() as usize).clamp(1, target_size);
+    let ox = (target_size - nw) / 2;
+    let oy = (target_size - nh) / 2;
+
+    let plane = target_size * target_size;
+    let mut out = vec![LETTERBOX_PAD_VALUE; INPUT_CHANNELS * plane];
+
+    let sample_px = |x: usize, y: usize| -> [f32; 3] {
+        let i = (y * sw + x) * 4;
+        let a = rgba[i + 3] as f32 / 255.0;
+        [
+            (rgba[i] as f32 / 255.0) * a,
+            (rgba[i + 1] as f32 / 255.0) * a,
+            (rgba[i + 2] as f32 / 255.0) * a,
+        ]
+    };
+
+    for ry in 0..nh {
+        let fy = if sh == 1 {
+            0.0
+        } else {
+            ((ry as f32 + 0.5) * sh as f32 / nh as f32 - 0.5).clamp(0.0, (sh - 1) as f32)
+        };
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+
+        for rx in 0..nw {
+            let fx = if sw == 1 {
+                0.0
+            } else {
+                ((rx as f32 + 0.5) * sw as f32 / nw as f32 - 0.5).clamp(0.0, (sw - 1) as f32)
+            };
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+
+            let p00 = sample_px(x0, y0);
+            let p10 = sample_px(x1, y0);
+            let p01 = sample_px(x0, y1);
+            let p11 = sample_px(x1, y1);
+
+            let dst = (oy + ry) * target_size + (ox + rx);
+            for c in 0..3 {
+                let top = p00[c] * (1.0 - wx) + p10[c] * wx;
+                let bot = p01[c] * (1.0 - wx) + p11[c] * wx;
+                out[c * plane + dst] = (top * (1.0 - wy) + bot * wy).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    let inv = 1.0 / target_size as f32;
+    Ok((out, [ox as f32 * inv, oy as f32 * inv, nw as f32 * inv, nh as f32 * inv]))
+}
+
+fn map_bbox_to_letterbox(bbox: [f32; 4], active: [f32; 4]) -> [f32; 4] {
+    [
+        (active[0] + bbox[0] * active[2]).clamp(0.0, 1.0),
+        (active[1] + bbox[1] * active[3]).clamp(0.0, 1.0),
+        (bbox[2] * active[2]).clamp(0.0, 1.0),
+        (bbox[3] * active[3]).clamp(0.0, 1.0),
+    ]
+}
+
+/// Compute local visual clutter/edge density inside `bbox` from `WorkingGrid`
+/// so clean high-contrast headlines are not falsely flagged with `!CLUT`.
+fn region_edge_clutter_density(grid: &WorkingGrid, bbox: [f32; 4]) -> f32 {
+    let (x0, y0, x1, y1) = grid_bounds(bbox, grid.w, grid.h);
+    let mut sum_grad = 0.0f32;
+    let mut high_cnt = 0.0f32;
+    let mut count = 0.0f32;
+
+    for y in y0..y1 {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(grid.h - 1);
+        for x in x0..x1 {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(grid.w - 1);
+            let gx = (grid.luma[y * grid.w + xp] - grid.luma[y * grid.w + xm]).abs();
+            let gy = (grid.luma[yp * grid.w + x] - grid.luma[ym * grid.w + x]).abs();
+            let g = (gx * gx + gy * gy).sqrt();
+            sum_grad += g;
+            if g > 0.22 {
+                high_cnt += 1.0;
+            }
+            count += 1.0;
+        }
+    }
+    if count <= 0.0 {
+        return 0.0;
+    }
+    (0.55 * (sum_grad / count * 2.4) + 0.45 * (high_cnt / count * 1.8)).clamp(0.0, 1.0)
 }
 
 fn pool_onnx_region(
@@ -676,7 +817,14 @@ impl PerceptionPort for OnnxPerceptionBackend {
     }
 
     fn observe(&self, input: &PerceptionInput<'_>) -> Result<PerceptionSnapshot> {
-        let mut rgb_nchw = resample_rgba_to_nchw_f32(input.rgba, input.width, input.height)?;
+        let (mut rgb_nchw, active_box) = if self.use_letterbox {
+            resample_rgba_letterbox_to_nchw_f32(input.rgba, input.width, input.height, self.input_size)?
+        } else {
+            (
+                resample_rgba_to_nchw_f32(input.rgba, input.width, input.height, self.input_size)?,
+                [0.0, 0.0, 1.0, 1.0],
+            )
+        };
         let (sal_probs, driver_maps, dens_pred) = self.run_inference(&mut rgb_nchw)?;
 
         let grid = WorkingGrid::from_rgba(input.rgba, input.width, input.height)?;
@@ -691,8 +839,14 @@ impl PerceptionPort for OnnxPerceptionBackend {
             let Some(bbox) = clipped_norm_bbox(layer, canvas_w, canvas_h) else {
                 continue;
             };
-            let (raw_weight, variance, density, driver) =
-                pool_onnx_region(bbox, &sal_probs, &driver_maps, max_sal_global);
+            let pool_box = if self.use_letterbox {
+                map_bbox_to_letterbox(bbox, active_box)
+            } else {
+                bbox
+            };
+            let (raw_weight, variance, _sal_density, driver) =
+                pool_onnx_region(pool_box, &sal_probs, &driver_maps, max_sal_global);
+            let density = region_edge_clutter_density(&grid, bbox);
 
             if total_layers > 1
                 && is_full_canvas_background_layer(layer, canvas_w, canvas_h, bg_hex, variance)
