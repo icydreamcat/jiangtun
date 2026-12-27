@@ -34,6 +34,7 @@ from adapters.complex_sources import (
     VaMuseumPosterSource,
     score_complex_graphic_purity,
 )
+from adapters.graphic_design_scenes import GraphicMcpClient, build_doc_on_mcp, generate_graphic_specs
 from adapters.human_graphic_train import _overlay_heatmap, compute_saliency_metrics
 from adapters.saliency_teacher import DualSaliencyTeacher, normalize_prob_map
 from adapters.stream_sources import Imp1kStreamSource, PkuPosterStreamSource, UEyesStreamSource, audit_chunk
@@ -838,9 +839,259 @@ def run_eval_all(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def run_polish_v121(args: argparse.Namespace) -> dict[str, Any]:
+    """Phase A: Top-1 peak preservation + UDE pairwise ranking polish on top of v12_complex_fovea."""
+    import torch
+    import torch.nn.functional as F
+
+    random.seed(int(args.seed))
+    np.random.seed(int(args.seed))
+    torch.manual_seed(int(args.seed))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    teacher = DualSaliencyTeacher(Path(args.design_teacher_onnx), device=str(device), dg_max_side=512, min_agree_cc=0.15)
+    model = build_fovea_net(backbone_name="convnext_atto", pretrained=False)
+    ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+    model.load_state_dict(ckpt.get("model") or ckpt, strict=True)
+    model = model.to(device)
+    print(f"[v12.1] Resumed strictly from {args.resume}", flush=True)
+
+    backbone_params, head_params = [], []
+    for name, p in model.named_parameters():
+        if "vision.backbone" in name:
+            backbone_params.append(p)
+        else:
+            head_params.append(p)
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": backbone_params, "lr": 1.5e-5},
+            {"params": head_params, "lr": 6.0e-5},
+        ],
+        weight_decay=1e-4,
+    )
+    chunks = int(args.chunks)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, chunks), eta_min=5e-6)
+
+    va_src = VaMuseumPosterSource(split="train", seed=int(args.seed) + 77)
+    wild_hard_src = HardMinedWildGraphicSource(split="train", seed=int(args.seed) + 77)
+    local_src = LocalComplexFolderSource(args.local_pool_dir, seed=int(args.seed) + 77)
+    imp_src = Imp1kStreamSource()
+    uey_tr = UEyesStreamSource(split="Train", window="3s", multi_horizon=True)
+    uey_val = UEyesStreamSource(split="Test", window="3s", multi_horizon=True)
+    pku_src = PkuPosterStreamSource()
+    sal_tr = SalTemptoVideoSource(split="train")
+    sal_ids = sal_tr.video_ids()
+
+    print("[v12.1] Loading held-out unseen complex val (n=24)...", flush=True)
+    complex_val = _load_complex_val_items(teacher, n_va=8, n_wild_hard=8, n_pt=4, n_ed=4)
+
+    best_score = -1e9
+    history: list[dict[str, Any]] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="jt_v121_work_") as wtmp:
+            wdir = Path(wtmp)
+            human_val = _load_human_eval_items(imp_src, uey_val, 880, 30, 0, 40, wdir / "hval")
+
+            # Render 72 live UDE static graphic anchor scenes with exact regions_gt & driver GT
+            ude_items: list[dict[str, Any]] = []
+            if args.ude:
+                ude_dir = wdir / "ude_anchors"
+                ude_dir.mkdir(parents=True, exist_ok=True)
+                specs = generate_graphic_specs(count=72, seed=20261229)
+                with GraphicMcpClient(Path(args.ude), ude_dir) as cli:
+                    for sp in specs:
+                        build_doc_on_mcp(cli, sp)
+                        rel = f"images/{sp['id']}.png"
+                        cli.call_tool("render_export", {"format": "png", "path": rel})
+                        with Image.open(ude_dir / rel) as im_u:
+                            pil_u = im_u.convert("RGB").copy()
+                        sp_lb = dict(sp)
+                        sp_lb["image_path"] = rel
+                        lb_regs = []
+                        for reg in sp.get("regions_gt") or []:
+                            nr = dict(reg)
+                            nr["bbox"] = letterbox_bbox_norm(reg["bbox"], pil_u.size, size=PERIPH_SIZE)
+                            lb_regs.append(nr)
+                        sp_lb["regions_gt"] = lb_regs
+                        tgt = jt_train.rasterize_targets(sp_lb, grid=SAL_GRID, base_dir=ude_dir)
+                        sal_t = tgt["target_sal"][0] if tgt["target_sal"].ndim == 3 else tgt["target_sal"]
+                        it_u = _prepare_static_item(
+                            pil_u,
+                            sal_t,
+                            regions_gt=sp.get("regions_gt") or [],
+                            driver_mask_gt=tgt["target_driver_mask"],
+                        )
+                        ude_items.append(it_u)
+                print(f"[v12.1] Rendered {len(ude_items)} UDE ranking/driver anchor scenes", flush=True)
+
+            base_c = _eval_curve(model, complex_val, device, torch, max_saccades=5, crop_frac=FOVEA_CROP_FRAC, use_repulsion=True)
+            base_h = _eval_curve(model, human_val, device, torch, max_saccades=5, crop_frac=FOVEA_CROP_FRAC, use_repulsion=True)
+            print(f"[v12.1] BASE complex_val: t4={base_c['curve']['t4']} t5={base_c['curve']['t5']}", flush=True)
+            print(f"[v12.1] BASE human_70:    t5={base_h['curve']['t5']}", flush=True)
+
+            for ch in range(chunks):
+                raw_c: list[dict[str, Any]] = []
+                raw_c.extend(local_src.next_batch(40))
+                raw_c.extend(va_src.next_batch(16))
+                raw_c.extend(wild_hard_src.next_batch(16))
+
+                complex_items: list[dict[str, Any]] = []
+                for r in raw_c:
+                    td = teacher.distill_complex_tiled(
+                        r["pil_rgb"],
+                        text_boxes=r.get("boxes"),
+                        global_w=0.50,
+                        tiled_w=0.32,
+                        des_w=0.18,
+                    )
+                    if not td["accepted"] and not str(r["source"]).startswith("local_"):
+                        continue
+                    it = _prepare_static_item(r["pil_rgb"], td["h3_prob"], h1s_orig=td["h1_prob"], h7s_orig=td["fused_prob"])
+                    complex_items.append(it)
+
+                anchor_items: list[dict[str, Any]] = []
+                video_clips: list[list[dict[str, Any]]] = []
+                with tempfile.TemporaryDirectory(prefix=f"jt_v121_c{ch + 1}_") as tmp:
+                    td_p = Path(tmp)
+                    imp_c, _ = audit_chunk(imp_src.fetch_chunk((ch * 10 + 120) % 700, 6, td_p), td_p)
+                    uey_c, _ = audit_chunk(uey_tr.fetch_chunk((ch * 10 + 120) % 900, 6, td_p), td_p)
+                    pku_c, _ = audit_chunk(pku_src.fetch_chunk((ch * 10 + 120) % 3000, 6, td_p), td_p)
+                    for rec in imp_c + uey_c + pku_c:
+                        with Image.open(td_p / rec["image_path"]) as im:
+                            pil = im.convert("RGB").copy()
+                        with Image.open(td_p / rec["target_sal_path"]) as sm:
+                            gt3 = np.asarray(sm.convert("L").resize((SAL_GRID, SAL_GRID), Image.BILINEAR), dtype=np.float32) / 255.0
+                        h1 = h7 = None
+                        if rec.get("target_sal_1s_path") and rec.get("target_sal_7s_path"):
+                            with Image.open(td_p / rec["target_sal_1s_path"]) as s1m:
+                                h1 = np.asarray(s1m.convert("L").resize((SAL_GRID, SAL_GRID), Image.BILINEAR), dtype=np.float32) / 255.0
+                            with Image.open(td_p / rec["target_sal_7s_path"]) as s7m:
+                                h7 = np.asarray(s7m.convert("L").resize((SAL_GRID, SAL_GRID), Image.BILINEAR), dtype=np.float32) / 255.0
+                        anchor_items.append(_prepare_static_item(pil, gt3, h1s_orig=h1, h7s_orig=h7))
+
+                    s_off = (ch * 6 + 18) % max(1, len(sal_ids))
+                    for vid in sal_ids[s_off : s_off + 6]:
+                        recs = sal_tr.fetch_clip(vid, td_p, num_frames=6, fps=2.0)
+                        if len(recs) < 3:
+                            continue
+                        fl = []
+                        for r in recs:
+                            with Image.open(r["image_path"]) as im:
+                                pil = im.convert("RGB").copy()
+                            it = _prepare_static_item(pil, r["gt_sal"])
+                            it["target_sal"] = it["sal"]
+                            it["driver_gt"] = None
+                            fl.append(it)
+                        video_clips.append(fl)
+
+                    if args.ude:
+                        mclips = generate_ude_motion_clips(Path(args.ude), td_p / "ude_m", num_clips=4, frames_per_clip=6, seed=int(args.seed) + ch * 31)
+                        for mc in mclips:
+                            fl = []
+                            for fr in mc:
+                                with Image.open(fr["image_path"]) as im:
+                                    pil = im.convert("RGB").copy()
+                                sp = dict(fr["spec"])
+                                sp["image_path"] = str(fr["image_path"])
+                                lb_regs = []
+                                for reg in sp.get("regions_gt") or []:
+                                    nr = dict(reg)
+                                    nr["bbox"] = letterbox_bbox_norm(reg["bbox"], pil.size, size=PERIPH_SIZE)
+                                    lb_regs.append(nr)
+                                sp["regions_gt"] = lb_regs
+                                tgt = jt_train.rasterize_targets(sp, grid=SAL_GRID, base_dir=Path("."))
+                                sal = tgt["target_sal"][0] if tgt["target_sal"].ndim == 3 else tgt["target_sal"]
+                                it = _prepare_static_item(pil, sal, driver_mask_gt=tgt["target_driver_mask"])
+                                it["target_sal"] = it["sal"]
+                                it["driver_gt"] = tgt["target_driver_mask"]
+                                it["is_cut"] = bool(fr.get("is_cut"))
+                                fl.append(it)
+                            video_clips.append(fl)
+
+                model.train()
+                random.shuffle(complex_items)
+                bs = 4
+                losses: list[float] = []
+                n_steps = max(1, (len(complex_items) + bs - 1) // bs)
+                for si in range(n_steps):
+                    optimizer.zero_grad(set_to_none=True)
+                    cb = complex_items[si * bs : (si + 1) * bs]
+                    # Peak-sharpened NSS weight = 0.28 for Top-1 preservation!
+                    lv = _step_complex_group(model, cb, device, torch, F, num_saccades=5, nss_w=0.28, loss_scale=0.85)
+
+                    # Every step: UDE static ranking & driver anchor (K=3 hops)
+                    if ude_items:
+                        ub = random.sample(ude_items, min(4, len(ude_items)))
+                        u_outs, _, _ = _rollout_5hop(model, ub, device, torch, num_saccades=3, use_repulsion=True)
+                        u_sal_b = torch.from_numpy(np.stack([x["sal"] for x in ub], axis=0)).unsqueeze(1).to(device)
+                        u_drv_b = torch.from_numpy(np.stack([x["driver_prior"] for x in ub], axis=0)).to(device)
+                        u_dens_b = torch.from_numpy(np.stack([x["dens"] for x in ub], axis=0)).to(device)
+                        u_final = u_outs[-1]
+                        l_u_sal = _sal_loss_fn(u_final["sal_logits"], u_final["sal_probs"], u_sal_b, torch, F, nss_w=0.25)
+                        l_u_drv = jt_train.driver_disentanglement_loss(u_final["driver_maps"], u_drv_b)
+                        l_u_dens = F.mse_loss(u_final["dens_pred"], u_dens_b)
+                        l_u_rank = jt_train.pairwise_region_ranking_loss(
+                            u_final["sal_probs"], [x["regions_gt"] for x in ub], margin=0.06
+                        )
+                        l_u = (0.60 * l_u_sal + 0.65 * l_u_drv + 0.20 * l_u_dens + 0.55 * l_u_rank) * 0.85
+                        l_u.backward()
+                        lv += float(l_u.detach().cpu().item())
+
+                    if anchor_items and si % 2 == 0:
+                        ab = random.sample(anchor_items, min(3, len(anchor_items)))
+                        lv += _step_complex_group(model, ab, device, torch, F, num_saccades=5, nss_w=0.20, loss_scale=0.35)
+                    if video_clips and si % 3 == 0:
+                        vc = video_clips[(si // 3) % len(video_clips)]
+                        vl, _, _ = _run_video_clip_bptt(model, vc, device, torch, F, loss_scale=0.45, train_mode=True)
+                        lv += vl
+
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+                    losses.append(lv)
+                scheduler.step()
+
+                ev_c = _eval_curve(model, complex_val, device, torch, max_saccades=5, crop_frac=FOVEA_CROP_FRAC, use_repulsion=True)
+                ev_h = _eval_curve(model, human_val, device, torch, max_saccades=5, crop_frac=FOVEA_CROP_FRAC, use_repulsion=True)
+                c_t4_cc = ev_c["curve"]["t4"]["cc"]
+                c_t5_top = ev_c["curve"]["t5"]["top_hit"]
+                h_t5_cc = ev_h["curve"]["t5"]["cc"]
+                score = 0.45 * c_t4_cc + 0.25 * c_t5_top + 0.30 * h_t5_cc
+                ml = round(statistics.mean(losses), 4) if losses else 0.0
+                print(
+                    f"[v12.1] Chunk {ch + 1}/{chunks} loss={ml:.4f} "
+                    f"complex t0={ev_c['curve']['t0']['cc']:.4f}->t4={c_t4_cc:.4f} (t5_top={c_t5_top:.3f}) | "
+                    f"human70 t5={h_t5_cc:.4f} | score={score:.4f}",
+                    flush=True,
+                )
+                history.append({"chunk": ch + 1, "loss": ml, "complex_val": ev_c, "human_70": ev_h, "score": round(score, 4)})
+                ck = {"model": model.state_dict(), "chunk": ch + 1, "score": score, "eval_complex": ev_c, "eval_human": ev_h}
+                torch.save(ck, out_dir / "latest_v121.pt")
+                if score > best_score:
+                    best_score = score
+                    torch.save(ck, out_dir / "best_v121.pt")
+                    print(f"[v12.1] NEW BEST best_v121.pt score={best_score:.4f}", flush=True)
+                (out_dir / "polish_metrics.json").write_text(
+                    json.dumps({"best_score": best_score, "baseline_complex": base_c, "baseline_human": base_h, "history": history}, indent=2),
+                    encoding="utf-8",
+                )
+                torch.cuda.empty_cache()
+                gc.collect()
+    finally:
+        imp_src.close()
+        uey_tr.close()
+        uey_val.close()
+        pku_src.close()
+        wild_hard_src.close()
+
+    return {"best_score": best_score, "checkpoint": str(out_dir / "best_v121.pt")}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Jiangtun v12_complex_fovea trainer & evaluator")
     p.add_argument("--train-complex", action="store_true")
+    p.add_argument("--polish-v121", action="store_true")
     p.add_argument("--eval-all", action="store_true")
     p.add_argument("--export-onnx", action="store_true")
     p.add_argument("--resume", default="")
@@ -866,6 +1117,8 @@ def main() -> None:
 
     if args.train_complex:
         run_train_complex(args)
+    if args.polish_v121:
+        run_polish_v121(args)
     if args.eval_all:
         run_eval_all(args)
     if args.export_onnx:

@@ -341,6 +341,9 @@ class DualSaliencyTeacher:
         text_boxes: Sequence[tuple[float, float, float, float] | tuple[float, float, float, float, float]] | None = None,
         global_max_side: int = 512,
         tile_max_side: int = 384,
+        global_w: float = 0.40,
+        tiled_w: float = 0.42,
+        des_w: float = 0.18,
     ) -> dict[str, Any]:
         """Multi-round high-res teacher for complex graphic compositing (``K=5`` hops).
 
@@ -355,9 +358,11 @@ class DualSaliencyTeacher:
         b_prior = rasterize_box_prior(text_boxes, grid=self.out_grid) if text_boxes else None
 
         agree = pearson_cc(p_dg_g, p_des)
+        tot = max(1e-6, float(global_w) + float(tiled_w) + float(des_w))
+        gw, tw, dw = float(global_w) / tot, float(tiled_w) / tot, float(des_w) / tot
         h1_prob = normalize_prob_map(np.power(np.maximum(p_dg_g, 0.0), 1.30))
         h3_prob = normalize_prob_map(0.55 * p_dg_g + 0.30 * p_dg_t + 0.15 * p_des)
-        base_h7 = 0.40 * p_dg_g + 0.42 * p_dg_t + 0.18 * p_des
+        base_h7 = gw * p_dg_g + tw * p_dg_t + dw * p_des
         if b_prior is not None:
             fused = normalize_prob_map(0.92 * base_h7 + 0.08 * b_prior)
         else:
