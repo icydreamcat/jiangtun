@@ -307,6 +307,7 @@ struct FoveaStreamState {
     prev_sal: Vec<f32>,
     prev_luma: Vec<f32>,
     prev_peak_xy: Option<[f32; 2]>,
+    prev_doc_revision: u64,
     frame_idx: u64,
 }
 
@@ -319,6 +320,7 @@ impl FoveaStreamState {
             prev_sal: vec![1.0 / plane as f32; plane],
             prev_luma: vec![0.0; FOVEA_PERIPH_SIZE * FOVEA_PERIPH_SIZE],
             prev_peak_xy: None,
+            prev_doc_revision: u64::MAX,
             frame_idx: 0,
         }
     }
@@ -985,6 +987,7 @@ fn pool_onnx_region(
 
     let mut sum_sal = 0.0f32;
     let mut sum_sal_sq = 0.0f32;
+    let mut max_sal = 0.0f32;
     let mut drv_sums = [0.0f32; DRIVER_CHANNELS];
     let mut count = 0.0f32;
 
@@ -995,6 +998,9 @@ fn pool_onnx_region(
             let s = sal_probs[idx];
             sum_sal += s;
             sum_sal_sq += s * s;
+            if s > max_sal {
+                max_sal = s;
+            }
             for (c, drv_sum) in drv_sums.iter_mut().enumerate() {
                 *drv_sum += driver_maps[c * plane + idx];
             }
@@ -1008,10 +1014,10 @@ fn pool_onnx_region(
 
     let mean_sal = sum_sal / count;
     let variance = (sum_sal_sq / count - mean_sal * mean_sal).max(0.0);
-    // Matches `pool_region_scores` in the trainer: blend mean intensity and integrated mass.
-    let raw_weight = (0.5 * mean_sal + 0.5 * sum_sal).max(0.0);
+    // Peak-aware pooling so tight focal titles hit by Hop #1 aren't drowned by huge flat plates.
+    let raw_weight = (0.40 * max_sal + 0.35 * mean_sal + 0.25 * sum_sal).max(0.0);
     let density = if max_sal_global > 1e-6 {
-        (mean_sal / max_sal_global).clamp(0.0, 1.0)
+        (max_sal / max_sal_global).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -1040,16 +1046,21 @@ fn pool_horizon_rankings(
         for (id, bbox) in layer_boxes {
             let (x0, y0, x1, y1) = grid_bounds(*bbox, SAL_GRID, SAL_GRID);
             let mut sum = 0.0f32;
+            let mut max_s = 0.0f32;
             let mut cnt = 0.0f32;
             for y in y0..y1 {
                 let row = y * SAL_GRID;
                 for x in x0..x1 {
-                    sum += slice[row + x];
+                    let s = slice[row + x];
+                    sum += s;
+                    if s > max_s {
+                        max_s = s;
+                    }
                     cnt += 1.0;
                 }
             }
             let w = if cnt > 0.0 {
-                (0.5 * (sum / cnt) + 0.5 * sum).max(0.0)
+                (0.40 * max_s + 0.35 * (sum / cnt) + 0.25 * sum).max(0.0)
             } else {
                 0.0
             };
@@ -1142,8 +1153,11 @@ impl PerceptionPort for OnnxPerceptionBackend {
             } else {
                 bbox
             };
-            let (raw_weight, variance, _sal_density, driver) =
+            let (mut raw_weight, variance, sal_peak_ratio, driver) =
                 pool_onnx_region(pool_box, &sal_probs, &driver_maps, max_sal_global);
+            if layer.kind == "text" && sal_peak_ratio >= 0.45 {
+                raw_weight *= 1.15;
+            }
             let density = region_edge_clutter_density(&grid, bbox);
 
             if total_layers > 1
@@ -1437,7 +1451,8 @@ fn run_fovea_observe(
     };
 
     let is_first = inner.state.frame_idx == 0;
-    let is_cut = !is_first && mean_dl > 0.22;
+    let is_doc_edit = !is_first && input.doc_revision != inner.state.prev_doc_revision;
+    let is_cut = !is_first && (mean_dl > 0.22 || is_doc_edit);
     let is_streaming = !is_first && !is_cut && mean_dl > 0.005;
 
     let mut prev_luma_in = if is_first || is_cut {
@@ -1712,6 +1727,7 @@ fn run_fovea_observe(
     };
     inner.state.prev_peak_xy = new_peak;
     inner.state.prev_luma = cur_luma;
+    inner.state.prev_doc_revision = input.doc_revision;
     inner.state.frame_idx += 1;
 
     let status = if is_cut {
