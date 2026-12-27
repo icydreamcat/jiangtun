@@ -251,6 +251,17 @@ pub struct HierarchyFeeling {
     pub flat_pairs: Vec<[String; 2]>,
 }
 
+/// Multi-horizon viewing scanpath (`1s` glance, `3s` focus, `7s` full scan).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TemporalHorizons {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub h1s: Vec<(String, u8)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub h3s: Vec<(String, u8)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub h7s: Vec<(String, u8)>,
+}
+
 /// Directed transition probability between two regions in the attention graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanpathTransition {
@@ -296,6 +307,8 @@ pub struct PerceptionSnapshot {
     pub color_feel: ColorFeeling,
     #[serde(default)]
     pub hierarchy_feel: HierarchyFeeling,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizons: Option<TemporalHorizons>,
 }
 
 /// Compact incremental diff between two [`PerceptionSnapshot`] versions.
@@ -1453,6 +1466,7 @@ impl PerceptionPort for ClassicalPerceptionBackend {
             quiet_zones,
             color_feel,
             hierarchy_feel,
+            horizons: None,
         })
     }
 }
@@ -1824,6 +1838,16 @@ pub fn extract_perception_flags(snapshot: &PerceptionSnapshot) -> Vec<String> {
     {
         push_unique(&mut flags, format!("!HIJ:{p}>{e}"));
     }
+    if let Some(a) = &snapshot.alignment
+        && a.first_fixation_match
+        && let Some(e) = &a.expected_first
+        && let Some(h) = &snapshot.horizons
+        && let Some((p1, pct)) = h.h1s.first()
+        && p1 != e
+        && *pct >= 15
+    {
+        push_unique(&mut flags, format!("!1S_MISS:{p1}>{e}"));
+    }
     if snapshot.clutter_pct >= 35 {
         for id in snapshot.crowded_regions.iter().take(2) {
             push_unique(&mut flags, format!("!CLUT:{id}"));
@@ -1834,7 +1858,15 @@ pub fn extract_perception_flags(snapshot: &PerceptionSnapshot) -> Vec<String> {
 
 /// Parse requested observation aspects (defaults to `["gaze"]`).
 pub fn parse_aspects(raw: Option<&Value>) -> Result<Vec<String>> {
-    const VALID: [&str; 6] = ["gaze", "color", "hierarchy", "density", "qa", "motion"];
+    const VALID: [&str; 7] = [
+        "gaze",
+        "color",
+        "hierarchy",
+        "density",
+        "qa",
+        "motion",
+        "horizons",
+    ];
     let Some(val) = raw else {
         return Ok(vec!["gaze".to_string()]);
     };
@@ -1866,7 +1898,7 @@ pub fn parse_aspects(raw: Option<&Value>) -> Result<Vec<String>> {
         let norm = item.trim().to_ascii_lowercase();
         if !VALID.contains(&norm.as_str()) {
             return Err(PerceptionError(format!(
-                "unknown aspect \"{item}\"; expected one of gaze|color|hierarchy|density|qa|motion"
+                "unknown aspect \"{item}\"; expected one of gaze|color|hierarchy|density|qa|motion|horizons"
             )));
         }
         push_unique(&mut out, norm);
@@ -2026,6 +2058,23 @@ pub fn format_aspect_payload(
                     "motion".to_string(),
                     json!({ "status": "static_frame", "segs": [] }),
                 );
+            }
+            "horizons" => {
+                if let Some(h) = &snapshot.horizons {
+                    let fmt_vec = |v: &[(String, u8)]| -> Vec<Value> {
+                        v.iter().map(|(id, pct)| json!([id, pct])).collect()
+                    };
+                    obj.insert(
+                        "horizons".to_string(),
+                        json!({
+                            "1s": fmt_vec(&h.h1s),
+                            "3s": fmt_vec(&h.h3s),
+                            "7s": fmt_vec(&h.h7s),
+                        }),
+                    );
+                } else {
+                    obj.insert("horizons".to_string(), json!({ "status": "unavailable" }));
+                }
             }
             _ => {}
         }
@@ -2220,6 +2269,7 @@ mod tests {
                 quiet_zones: vec!["BR".to_string()],
                 color_feel: ColorFeeling::default(),
                 hierarchy_feel: HierarchyFeeling::default(),
+                horizons: None,
             }
         };
 
@@ -2424,5 +2474,89 @@ mod tests {
         assert_eq!(p3["gaze"], "same");
 
         assert!(parse_aspects(Some(&json!(["bogus"]))).is_err());
+    }
+
+    #[test]
+    fn horizons_aspect_and_1s_miss_flag() {
+        let parsed = parse_aspects(Some(&json!(["gaze", "horizons"]))).unwrap();
+        assert_eq!(parsed, vec!["gaze", "horizons"]);
+
+        let snap = PerceptionSnapshot {
+            schema_version: PERCEPTION_SCHEMA_VERSION,
+            backend: "jiangtun-onnx-v1".to_string(),
+            doc_revision: 1,
+            obs_version: 1,
+            width: 384,
+            height: 384,
+            regions: vec![
+                RegionObservation {
+                    id: "headline".to_string(),
+                    kind: "text".to_string(),
+                    bbox: [0.1, 0.1, 0.4, 0.2],
+                    weight: 0.6,
+                    weight_pct: 60,
+                    driver: "L".to_string(),
+                    zone: "TL".to_string(),
+                    density: 0.3,
+                    orientation: "horizontal".to_string(),
+                },
+                RegionObservation {
+                    id: "sticker".to_string(),
+                    kind: "rect".to_string(),
+                    bbox: [0.6, 0.2, 0.2, 0.2],
+                    weight: 0.4,
+                    weight_pct: 40,
+                    driver: "C".to_string(),
+                    zone: "TR".to_string(),
+                    density: 0.2,
+                    orientation: "isotropic".to_string(),
+                },
+            ],
+            scanpath: vec!["headline".to_string(), "sticker".to_string()],
+            transitions: vec![],
+            alignment: Some(MountainAlignment {
+                first_fixation_match: true,
+                expected_first: Some("headline".to_string()),
+                predicted_first: Some("headline".to_string()),
+                order_correlation: 1.0,
+                max_drift_region: None,
+                summary: "aligned".to_string(),
+            }),
+            info_density_pct: 20,
+            clutter_pct: 15,
+            crowded_regions: vec![],
+            quiet_zones: vec!["BR".to_string()],
+            color_feel: ColorFeeling::default(),
+            hierarchy_feel: HierarchyFeeling::default(),
+            horizons: Some(TemporalHorizons {
+                h1s: vec![("sticker".to_string(), 55), ("headline".to_string(), 45)],
+                h3s: vec![("headline".to_string(), 60), ("sticker".to_string(), 40)],
+                h7s: vec![("headline".to_string(), 58), ("sticker".to_string(), 42)],
+            }),
+        };
+
+        let flags = extract_perception_flags(&snap);
+        assert!(flags.contains(&"!1S_MISS:sticker>headline".to_string()), "{flags:?}");
+
+        let decision = ObservationDecision {
+            level: "L2".to_string(),
+            wake_agent: true,
+            reason: "baseline".to_string(),
+            base_version: None,
+            version: 1,
+            doc_revision: 1,
+            delta: None,
+            snapshot: None,
+            roi_hint: None,
+        };
+        let payload = format_aspect_payload(&decision, &snap, &parsed, None, false);
+        assert_eq!(payload["horizons"]["1s"][0], json!(["sticker", 55]));
+        assert_eq!(payload["horizons"]["3s"][0], json!(["headline", 60]));
+        assert_eq!(payload["horizons"]["7s"][0], json!(["headline", 58]));
+
+        let mut no_hor = snap.clone();
+        no_hor.horizons = None;
+        let payload_unavail = format_aspect_payload(&decision, &no_hor, &parsed, None, false);
+        assert_eq!(payload_unavail["horizons"]["status"], "unavailable");
     }
 }

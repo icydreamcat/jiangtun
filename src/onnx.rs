@@ -13,10 +13,11 @@ use libloading::{Library, Symbol};
 
 use crate::{
     PERCEPTION_SCHEMA_VERSION, PerceptionError, PerceptionInput, PerceptionPort,
-    PerceptionSnapshot, RegionObservation, Result, WorkingGrid, build_scanpath_and_transitions,
-    clipped_norm_bbox, compute_color_feeling, compute_hierarchy_feeling, compute_mountain_alignment,
-    crowded_regions_from_regions, grid_bounds, is_full_canvas_background_layer, make_region,
-    pct_u8, quiet_zones_from_map, round4,
+    PerceptionSnapshot, RegionObservation, Result, TemporalHorizons, WorkingGrid,
+    build_scanpath_and_transitions, clipped_norm_bbox, compute_color_feeling,
+    compute_hierarchy_feeling, compute_mountain_alignment, crowded_regions_from_regions,
+    grid_bounds, is_full_canvas_background_layer, make_region, pct_u8, quiet_zones_from_map,
+    round4,
 };
 
 const ORT_API_VERSION: u32 = 17;
@@ -32,6 +33,7 @@ const LETTERBOX_PAD_VALUE: f32 = 20.0 / 255.0;
 const INPUT_CHANNELS: usize = 3;
 const SAL_GRID: usize = 32;
 const DRIVER_CHANNELS: usize = 4;
+const HORIZON_CHANNELS: usize = 3;
 const DENS_DIM: usize = 2;
 const DRIVERS: [&str; 4] = ["L", "C", "K", "M"];
 
@@ -256,6 +258,7 @@ pub struct OnnxPerceptionBackend {
     inner: Mutex<OrtSessionInner>,
     input_size: usize,
     use_letterbox: bool,
+    has_horizons: bool,
 }
 
 #[cfg(windows)]
@@ -367,17 +370,23 @@ impl OnnxPerceptionBackend {
             inner.fns.check_status(st, "CreateSession")?;
         }
 
-        // Auto-probe input spatial size once at load time: prefer 384x384 letterbox (v2 Pro),
-        // fall back cleanly to 256x256 (legacy v1-v7 models).
+        // Auto-probe input spatial size & optional `sal_horizons` output once at load time:
+        // 1) 384x384 letterbox + 4 outputs (`sal_horizons`, v8_pro/v9_apex/v10_wild)
+        // 2) 384x384 letterbox + 3 outputs
+        // 3) 256x256 legacy + 3 outputs (v1-v7)
         let mut backend = Self {
             inner: Mutex::new(inner),
             input_size: V2_INPUT_SIZE,
             use_letterbox: true,
+            has_horizons: true,
         };
         let mut probe_384 = vec![0.0f32; INPUT_CHANNELS * V2_INPUT_SIZE * V2_INPUT_SIZE];
         if backend.run_inference(&mut probe_384).is_err() {
-            backend.input_size = LEGACY_INPUT_SIZE;
-            backend.use_letterbox = false;
+            backend.has_horizons = false;
+            if backend.run_inference(&mut probe_384).is_err() {
+                backend.input_size = LEGACY_INPUT_SIZE;
+                backend.use_letterbox = false;
+            }
         }
         Ok(backend)
     }
@@ -399,7 +408,7 @@ impl OnnxPerceptionBackend {
     fn run_inference(
         &self,
         rgb_nchw: &mut [f32],
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Option<Vec<f32>>)> {
         let inner = self
             .inner
             .lock()
@@ -414,19 +423,22 @@ impl OnnxPerceptionBackend {
         let input_bytes = std::mem::size_of_val(rgb_nchw);
 
         let mut input_tensor: *mut OrtValue = ptr::null_mut();
-        let mut outputs: [*mut OrtValue; 3] = [ptr::null_mut(); 3];
+        let mut outputs: [*mut OrtValue; 4] = [ptr::null_mut(); 4];
 
         let input_name = CString::new("rgb").expect("static string");
         let out_sal_name = CString::new("sal_probs").expect("static string");
         let out_drv_name = CString::new("driver_maps").expect("static string");
         let out_dens_name = CString::new("dens_pred").expect("static string");
+        let out_hor_name = CString::new("sal_horizons").expect("static string");
 
         let input_names = [input_name.as_ptr()];
-        let output_names = [
+        let output_names_all = [
             out_sal_name.as_ptr(),
             out_drv_name.as_ptr(),
             out_dens_name.as_ptr(),
+            out_hor_name.as_ptr(),
         ];
+        let out_count = if self.has_horizons { 4 } else { 3 };
 
         let result = (|| unsafe {
             let st = (inner.fns.create_tensor_with_data)(
@@ -449,8 +461,8 @@ impl OnnxPerceptionBackend {
                 input_names.as_ptr(),
                 inputs.as_ptr(),
                 inputs.len(),
-                output_names.as_ptr(),
-                output_names.len(),
+                output_names_all.as_ptr(),
+                out_count,
                 outputs.as_mut_ptr(),
             );
             inner.fns.check_status(st, "Run")?;
@@ -460,7 +472,13 @@ impl OnnxPerceptionBackend {
             let sal_probs = copy_output_f32(&inner.fns, outputs[0], sal_len, "sal_probs")?;
             let driver_maps = copy_output_f32(&inner.fns, outputs[1], drv_len, "driver_maps")?;
             let dens_pred = copy_output_f32(&inner.fns, outputs[2], DENS_DIM, "dens_pred")?;
-            Ok((sal_probs, driver_maps, dens_pred))
+            let sal_horizons = if self.has_horizons {
+                let hor_len = HORIZON_CHANNELS * SAL_GRID * SAL_GRID;
+                Some(copy_output_f32(&inner.fns, outputs[3], hor_len, "sal_horizons")?)
+            } else {
+                None
+            };
+            Ok((sal_probs, driver_maps, dens_pred, sal_horizons))
         })();
 
         unsafe {
@@ -811,6 +829,61 @@ fn pool_onnx_region(
     (raw_weight, variance, density, DRIVERS[best_ch])
 }
 
+fn pool_horizon_rankings(
+    layer_boxes: &[(String, [f32; 4])],
+    sal_horizons: &[f32],
+) -> TemporalHorizons {
+    let plane = SAL_GRID * SAL_GRID;
+    let pool_channel = |ch: usize| -> Vec<(String, u8)> {
+        let slice = &sal_horizons[ch * plane..(ch + 1) * plane];
+        let mut raw: Vec<(String, f32)> = Vec::with_capacity(layer_boxes.len());
+        let mut total = 0.0f32;
+        for (id, bbox) in layer_boxes {
+            let (x0, y0, x1, y1) = grid_bounds(*bbox, SAL_GRID, SAL_GRID);
+            let mut sum = 0.0f32;
+            let mut cnt = 0.0f32;
+            for y in y0..y1 {
+                let row = y * SAL_GRID;
+                for x in x0..x1 {
+                    sum += slice[row + x];
+                    cnt += 1.0;
+                }
+            }
+            let w = if cnt > 0.0 {
+                (0.5 * (sum / cnt) + 0.5 * sum).max(0.0)
+            } else {
+                0.0
+            };
+            total += w;
+            raw.push((id.clone(), w));
+        }
+        let mut scored: Vec<(String, f32, u8)> = raw
+            .into_iter()
+            .map(|(id, w)| {
+                let nw = if total > 1e-6 { w / total } else { 0.0 };
+                (id, nw, pct_u8(nw))
+            })
+            .filter(|(_, _, pct)| *pct > 0)
+            .collect();
+        scored.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored
+            .into_iter()
+            .take(5)
+            .map(|(id, _, pct)| (id, pct))
+            .collect()
+    };
+
+    TemporalHorizons {
+        h1s: pool_channel(0),
+        h3s: pool_channel(1),
+        h7s: pool_channel(2),
+    }
+}
+
 impl PerceptionPort for OnnxPerceptionBackend {
     fn backend(&self) -> &'static str {
         "jiangtun-onnx-v1"
@@ -825,7 +898,8 @@ impl PerceptionPort for OnnxPerceptionBackend {
                 [0.0, 0.0, 1.0, 1.0],
             )
         };
-        let (sal_probs, driver_maps, dens_pred) = self.run_inference(&mut rgb_nchw)?;
+        let (sal_probs, driver_maps, dens_pred, sal_horizons) =
+            self.run_inference(&mut rgb_nchw)?;
 
         let grid = WorkingGrid::from_rgba(input.rgba, input.width, input.height)?;
         let bg_hex = input.canvas.background.as_str();
@@ -835,6 +909,7 @@ impl PerceptionPort for OnnxPerceptionBackend {
 
         let total_layers = input.layers.len();
         let mut regions: Vec<RegionObservation> = Vec::new();
+        let mut region_pool_boxes: Vec<(String, [f32; 4])> = Vec::new();
         for (idx, layer) in input.layers.iter().enumerate() {
             let Some(bbox) = clipped_norm_bbox(layer, canvas_w, canvas_h) else {
                 continue;
@@ -859,6 +934,7 @@ impl PerceptionPort for OnnxPerceptionBackend {
             } else {
                 layer.id.clone()
             };
+            region_pool_boxes.push((id.clone(), pool_box));
             regions.push(make_region(
                 id,
                 &layer.kind,
@@ -895,6 +971,9 @@ impl PerceptionPort for OnnxPerceptionBackend {
         let quiet_zones = quiet_zones_from_map(&sal_probs, SAL_GRID, SAL_GRID);
         let color_feel = compute_color_feeling(&grid, bg_hex, &regions);
         let hierarchy_feel = compute_hierarchy_feeling(&regions, &scanpath);
+        let horizons = sal_horizons
+            .as_deref()
+            .map(|h| pool_horizon_rankings(&region_pool_boxes, h));
 
         Ok(PerceptionSnapshot {
             schema_version: PERCEPTION_SCHEMA_VERSION,
@@ -913,6 +992,7 @@ impl PerceptionPort for OnnxPerceptionBackend {
             quiet_zones,
             color_feel,
             hierarchy_feel,
+            horizons,
         })
     }
 }
@@ -1006,5 +1086,9 @@ mod tests {
             "expected chroma_pop driver C, got {:?} (regions: {:?})",
             chroma.driver, snap.regions
         );
+        if backend.has_horizons {
+            let h = snap.horizons.as_ref().expect("expected temporal horizons");
+            assert!(!h.h1s.is_empty() && !h.h3s.is_empty() && !h.h7s.is_empty(), "{h:?}");
+        }
     }
 }
