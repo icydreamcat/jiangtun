@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use libloading::{Library, Symbol};
 
 use crate::{
-    PERCEPTION_SCHEMA_VERSION, PerceptionError, PerceptionInput, PerceptionPort,
+    MotionFeeling, PERCEPTION_SCHEMA_VERSION, PerceptionError, PerceptionInput, PerceptionPort,
     PerceptionSnapshot, RegionObservation, Result, TemporalHorizons, WorkingGrid,
     build_scanpath_and_transitions, clipped_norm_bbox, compute_color_feeling,
     compute_hierarchy_feeling, compute_mountain_alignment, crowded_regions_from_regions,
@@ -29,6 +29,14 @@ const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: c_int = 1;
 
 const LEGACY_INPUT_SIZE: usize = 256;
 const V2_INPUT_SIZE: usize = 384;
+const FOVEA_PERIPH_SIZE: usize = 160;
+const FOVEA_PATCH_SIZE: usize = 192;
+const FOVEA_PATCH_GRID: usize = 12;
+const FOVEA_PERIPH_DIM: usize = 96;
+const FOVEA_RET_DIM: usize = 48;
+const FOVEA_CORTEX_DIM: usize = 64;
+const FOVEA_CROP_FRAC: f32 = 0.40;
+const FOVEA_IOR_STRENGTH: f32 = 0.85;
 const LETTERBOX_PAD_VALUE: f32 = 20.0 / 255.0;
 const INPUT_CHANNELS: usize = 3;
 const SAL_GRID: usize = 32;
@@ -253,12 +261,115 @@ impl Drop for OrtSessionInner {
     }
 }
 
+struct FoveaSessionsInner {
+    fns: OrtFns,
+    env: *mut OrtEnv,
+    mem_info: *mut OrtMemoryInfo,
+    options: *mut OrtSessionOptions,
+    periph: *mut OrtSession,
+    patch: *mut OrtSession,
+    cortex: *mut OrtSession,
+    state: FoveaStreamState,
+    _lib: Library,
+}
+
+unsafe impl Send for FoveaSessionsInner {}
+
+impl Drop for FoveaSessionsInner {
+    fn drop(&mut self) {
+        unsafe {
+            for sess in [&mut self.cortex, &mut self.patch, &mut self.periph] {
+                if !sess.is_null() {
+                    (self.fns.release_session)(*sess);
+                    *sess = ptr::null_mut();
+                }
+            }
+            if !self.options.is_null() {
+                (self.fns.release_session_options)(self.options);
+                self.options = ptr::null_mut();
+            }
+            if !self.mem_info.is_null() {
+                (self.fns.release_memory_info)(self.mem_info);
+                self.mem_info = ptr::null_mut();
+            }
+            if !self.env.is_null() {
+                (self.fns.release_env)(self.env);
+                self.env = ptr::null_mut();
+            }
+        }
+    }
+}
+
+struct FoveaStreamState {
+    h: Vec<f32>,
+    visited: Vec<f32>,
+    prev_sal: Vec<f32>,
+    prev_luma: Vec<f32>,
+    prev_peak_xy: Option<[f32; 2]>,
+    frame_idx: u64,
+}
+
+impl FoveaStreamState {
+    fn new() -> Self {
+        let plane = SAL_GRID * SAL_GRID;
+        Self {
+            h: vec![0.0; FOVEA_CORTEX_DIM * plane],
+            visited: vec![0.0; plane],
+            prev_sal: vec![1.0 / plane as f32; plane],
+            prev_luma: vec![0.0; FOVEA_PERIPH_SIZE * FOVEA_PERIPH_SIZE],
+            prev_peak_xy: None,
+            frame_idx: 0,
+        }
+    }
+
+    fn reset_memory(&mut self) {
+        let plane = SAL_GRID * SAL_GRID;
+        self.h.fill(0.0);
+        self.visited.fill(0.0);
+        self.prev_sal.fill(1.0 / plane as f32);
+    }
+}
+
+enum BackendKind {
+    Single {
+        inner: Mutex<OrtSessionInner>,
+        input_size: usize,
+        use_letterbox: bool,
+        has_horizons: bool,
+    },
+    Fovea {
+        inner: Mutex<FoveaSessionsInner>,
+    },
+}
+
 /// ONNX Runtime perception backend (`jiangtun-onnx-v1`).
+///
+/// Supports both legacy single-file ONNX models (`v1`–`v10_wild`) and the
+/// 3-graph biomimetic foveated streaming engine (`v11_fovea`).
 pub struct OnnxPerceptionBackend {
-    inner: Mutex<OrtSessionInner>,
-    input_size: usize,
-    use_letterbox: bool,
-    has_horizons: bool,
+    kind: BackendKind,
+}
+
+fn resolve_fovea_triplet(model_path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    if model_path.is_dir() {
+        let p = model_path.join("jiangtun-fovea-periph.onnx");
+        let f = model_path.join("jiangtun-fovea-patch.onnx");
+        let c = model_path.join("jiangtun-fovea-cortex.onnx");
+        if p.is_file() && f.is_file() && c.is_file() {
+            return Some((p, f, c));
+        }
+        return None;
+    }
+    let name = model_path.file_name()?.to_str()?;
+    if name.contains("-periph") {
+        let dir = model_path.parent()?;
+        let patch = dir.join(name.replace("-periph", "-patch"));
+        let cortex = dir.join(name.replace("-periph", "-cortex"));
+        if model_path.is_file() && patch.is_file() && cortex.is_file() {
+            return Some((model_path.to_path_buf(), patch, cortex));
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -285,9 +396,11 @@ fn path_to_ort_chars(path: &Path) -> Result<Vec<c_char>> {
 }
 
 impl OnnxPerceptionBackend {
-    /// Load ONNX Runtime from `dll_path` and initialize a CPU session for `model_path`.
+    /// Load ONNX Runtime from `dll_path` and initialize either a single-file
+    /// session or a 3-graph biomimetic Fovea streaming engine.
     pub fn load(dll_path: &Path, model_path: &Path) -> Result<Self> {
-        if !model_path.is_file() {
+        let fovea_triplet = resolve_fovea_triplet(model_path);
+        if fovea_triplet.is_none() && !model_path.is_file() {
             return Err(PerceptionError(format!(
                 "onnx model file not found: {}",
                 model_path.display()
@@ -323,6 +436,61 @@ impl OnnxPerceptionBackend {
         };
 
         let fns = unsafe { OrtFns::from_api(api_ptr)? };
+
+        if let Some((periph_p, patch_p, cortex_p)) = fovea_triplet {
+            let mut inner = FoveaSessionsInner {
+                fns,
+                env: ptr::null_mut(),
+                mem_info: ptr::null_mut(),
+                options: ptr::null_mut(),
+                periph: ptr::null_mut(),
+                patch: ptr::null_mut(),
+                cortex: ptr::null_mut(),
+                state: FoveaStreamState::new(),
+                _lib: lib,
+            };
+            let log_id = CString::new("jiangtun-fovea").expect("static string without NUL");
+            unsafe {
+                inner.fns.check_status(
+                    (inner.fns.create_env)(ORT_LOGGING_LEVEL_WARNING, log_id.as_ptr(), &mut inner.env),
+                    "CreateEnv",
+                )?;
+                inner.fns.check_status(
+                    (inner.fns.create_cpu_memory_info)(
+                        ORT_ARENA_ALLOCATOR,
+                        ORT_MEM_TYPE_DEFAULT,
+                        &mut inner.mem_info,
+                    ),
+                    "CreateCpuMemoryInfo",
+                )?;
+                inner
+                    .fns
+                    .check_status((inner.fns.create_session_options)(&mut inner.options), "CreateSessionOptions")?;
+                inner
+                    .fns
+                    .check_status((inner.fns.set_intra_op_num_threads)(inner.options, 4), "SetIntraOpNumThreads")?;
+                inner.fns.check_status(
+                    (inner.fns.set_session_graph_opt_level)(inner.options, ORT_ENABLE_ALL),
+                    "SetSessionGraphOptimizationLevel",
+                )?;
+                for (p, dst) in [
+                    (&periph_p, &mut inner.periph),
+                    (&patch_p, &mut inner.patch),
+                    (&cortex_p, &mut inner.cortex),
+                ] {
+                    let ort_p = path_to_ort_chars(p)?;
+                    inner.fns.check_status(
+                        (inner.fns.create_session)(inner.env, ort_p.as_ptr(), inner.options, dst),
+                        "CreateSession(fovea)",
+                    )?;
+                }
+            }
+            return Ok(Self {
+                kind: BackendKind::Fovea {
+                    inner: Mutex::new(inner),
+                },
+            });
+        }
 
         let mut inner = OrtSessionInner {
             fns,
@@ -375,20 +543,42 @@ impl OnnxPerceptionBackend {
         // 2) 384x384 letterbox + 3 outputs
         // 3) 256x256 legacy + 3 outputs (v1-v7)
         let mut backend = Self {
-            inner: Mutex::new(inner),
-            input_size: V2_INPUT_SIZE,
-            use_letterbox: true,
-            has_horizons: true,
+            kind: BackendKind::Single {
+                inner: Mutex::new(inner),
+                input_size: V2_INPUT_SIZE,
+                use_letterbox: true,
+                has_horizons: true,
+            },
         };
         let mut probe_384 = vec![0.0f32; INPUT_CHANNELS * V2_INPUT_SIZE * V2_INPUT_SIZE];
         if backend.run_inference(&mut probe_384).is_err() {
-            backend.has_horizons = false;
+            if let BackendKind::Single { has_horizons, .. } = &mut backend.kind {
+                *has_horizons = false;
+            }
             if backend.run_inference(&mut probe_384).is_err() {
-                backend.input_size = LEGACY_INPUT_SIZE;
-                backend.use_letterbox = false;
+                if let BackendKind::Single {
+                    input_size,
+                    use_letterbox,
+                    ..
+                } = &mut backend.kind
+                {
+                    *input_size = LEGACY_INPUT_SIZE;
+                    *use_letterbox = false;
+                }
             }
         }
         Ok(backend)
+    }
+
+    pub fn has_horizons(&self) -> bool {
+        match &self.kind {
+            BackendKind::Single { has_horizons, .. } => *has_horizons,
+            BackendKind::Fovea { .. } => true,
+        }
+    }
+
+    pub fn is_fovea(&self) -> bool {
+        matches!(self.kind, BackendKind::Fovea { .. })
     }
 
     /// Discover the ONNX model and runtime library from env vars or workspace paths.
@@ -409,16 +599,24 @@ impl OnnxPerceptionBackend {
         &self,
         rgb_nchw: &mut [f32],
     ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Option<Vec<f32>>)> {
-        let inner = self
-            .inner
+        let BackendKind::Single {
+            inner: inner_mutex,
+            input_size,
+            has_horizons,
+            ..
+        } = &self.kind
+        else {
+            return Err(PerceptionError("run_inference called on Fovea backend".to_string()));
+        };
+        let inner = inner_mutex
             .lock()
             .map_err(|_| PerceptionError("onnxruntime session mutex poisoned".to_string()))?;
 
         let input_shape: [i64; 4] = [
             1,
             INPUT_CHANNELS as i64,
-            self.input_size as i64,
-            self.input_size as i64,
+            *input_size as i64,
+            *input_size as i64,
         ];
         let input_bytes = std::mem::size_of_val(rgb_nchw);
 
@@ -438,7 +636,7 @@ impl OnnxPerceptionBackend {
             out_dens_name.as_ptr(),
             out_hor_name.as_ptr(),
         ];
-        let out_count = if self.has_horizons { 4 } else { 3 };
+        let out_count = if *has_horizons { 4 } else { 3 };
 
         let result = (|| unsafe {
             let st = (inner.fns.create_tensor_with_data)(
@@ -472,7 +670,7 @@ impl OnnxPerceptionBackend {
             let sal_probs = copy_output_f32(&inner.fns, outputs[0], sal_len, "sal_probs")?;
             let driver_maps = copy_output_f32(&inner.fns, outputs[1], drv_len, "driver_maps")?;
             let dens_pred = copy_output_f32(&inner.fns, outputs[2], DENS_DIM, "dens_pred")?;
-            let sal_horizons = if self.has_horizons {
+            let sal_horizons = if *has_horizons {
                 let hor_len = HORIZON_CHANNELS * SAL_GRID * SAL_GRID;
                 Some(copy_output_f32(&inner.fns, outputs[3], hor_len, "sal_horizons")?)
             } else {
@@ -890,16 +1088,40 @@ impl PerceptionPort for OnnxPerceptionBackend {
     }
 
     fn observe(&self, input: &PerceptionInput<'_>) -> Result<PerceptionSnapshot> {
-        let (mut rgb_nchw, active_box) = if self.use_letterbox {
-            resample_rgba_letterbox_to_nchw_f32(input.rgba, input.width, input.height, self.input_size)?
-        } else {
-            (
-                resample_rgba_to_nchw_f32(input.rgba, input.width, input.height, self.input_size)?,
-                [0.0, 0.0, 1.0, 1.0],
-            )
-        };
-        let (sal_probs, driver_maps, dens_pred, sal_horizons) =
-            self.run_inference(&mut rgb_nchw)?;
+        let (use_letterbox, active_box, sal_probs, driver_maps, dens_pred, sal_horizons, motion_feel, saccade_points) =
+            match &self.kind {
+                BackendKind::Single {
+                    input_size,
+                    use_letterbox,
+                    ..
+                } => {
+                    let (mut rgb_nchw, active_box) = if *use_letterbox {
+                        resample_rgba_letterbox_to_nchw_f32(
+                            input.rgba,
+                            input.width,
+                            input.height,
+                            *input_size,
+                        )?
+                    } else {
+                        (
+                            resample_rgba_to_nchw_f32(
+                                input.rgba,
+                                input.width,
+                                input.height,
+                                *input_size,
+                            )?,
+                            [0.0, 0.0, 1.0, 1.0],
+                        )
+                    };
+                    let (sal, drv, dens, hors) = self.run_inference(&mut rgb_nchw)?;
+                    (*use_letterbox, active_box, sal, drv, dens, hors, None, Vec::new())
+                }
+                BackendKind::Fovea { inner: mutex } => {
+                    let (sal, drv, dens, hors, active_box, mfeel, pts) =
+                        run_fovea_observe(mutex, input)?;
+                    (true, active_box, sal, drv, dens, Some(hors), Some(mfeel), pts)
+                }
+            };
 
         let grid = WorkingGrid::from_rgba(input.rgba, input.width, input.height)?;
         let bg_hex = input.canvas.background.as_str();
@@ -914,7 +1136,7 @@ impl PerceptionPort for OnnxPerceptionBackend {
             let Some(bbox) = clipped_norm_bbox(layer, canvas_w, canvas_h) else {
                 continue;
             };
-            let pool_box = if self.use_letterbox {
+            let pool_box = if use_letterbox {
                 map_bbox_to_letterbox(bbox, active_box)
             } else {
                 bbox
@@ -975,6 +1197,29 @@ impl PerceptionPort for OnnxPerceptionBackend {
             .as_deref()
             .map(|h| pool_horizon_rankings(&region_pool_boxes, h));
 
+        let final_motion = motion_feel.map(|mut mf| {
+            // Map foveal saccade points & moving regions onto layer IDs
+            let mut sac_ids = Vec::new();
+            for [cx, cy] in saccade_points {
+                if let Some(r) = regions.iter().find(|reg| {
+                    let [x, y, w, h] = reg.bbox;
+                    cx >= x && cx <= x + w && cy >= y && cy <= y + h
+                }) {
+                    sac_ids.push(r.id.clone());
+                } else if let Some(first) = scanpath.first() {
+                    sac_ids.push(first.clone());
+                }
+            }
+            mf.saccades = sac_ids;
+            mf.moving_regions = regions
+                .iter()
+                .filter(|r| r.driver == "M")
+                .map(|r| r.id.clone())
+                .collect();
+            mf.dead_zone = max_sal_global < 0.004;
+            mf
+        });
+
         Ok(PerceptionSnapshot {
             schema_version: PERCEPTION_SCHEMA_VERSION,
             backend: self.backend().to_string(),
@@ -993,8 +1238,466 @@ impl PerceptionPort for OnnxPerceptionBackend {
             color_feel,
             hierarchy_feel,
             horizons,
+            motion_feel: final_motion,
         })
     }
+}
+
+fn luma_plane_from_nchw(nchw: &[f32], side: usize) -> Vec<f32> {
+    let plane = side * side;
+    let mut out = vec![0.0f32; plane];
+    for i in 0..plane {
+        out[i] = 0.2126 * nchw[i] + 0.7152 * nchw[plane + i] + 0.0722 * nchw[2 * plane + i];
+    }
+    out
+}
+
+fn select_next_saccade_rs(
+    sal_32: &[f32],
+    visited_32: &[f32],
+    active_box: [f32; 4],
+    orig_w: u32,
+    orig_h: u32,
+) -> ([f32; 2], [f32; 4], [f32; 4]) {
+    let [lx0, ly0, lw, lh] = active_box;
+    let gx0 = ((lx0 * SAL_GRID as f32).floor() as usize).min(SAL_GRID - 1);
+    let gy0 = ((ly0 * SAL_GRID as f32).floor() as usize).min(SAL_GRID - 1);
+    let gx1 = (((lx0 + lw) * SAL_GRID as f32).ceil() as usize).clamp(gx0 + 1, SAL_GRID);
+    let gy1 = (((ly0 + lh) * SAL_GRID as f32).ceil() as usize).clamp(gy0 + 1, SAL_GRID);
+
+    let mut best_score = f32::NEG_INFINITY;
+    let mut best_x = gx0;
+    let mut best_y = gy0;
+    for y in gy0..gy1 {
+        for x in gx0..gx1 {
+            let idx = y * SAL_GRID + x;
+            let sc = sal_32[idx].max(0.0) * (1.0 - FOVEA_IOR_STRENGTH * visited_32[idx].clamp(0.0, 1.0));
+            if sc > best_score {
+                best_score = sc;
+                best_x = x;
+                best_y = y;
+            }
+        }
+    }
+
+    let cx_lb = (best_x as f32 + 0.5) / SAL_GRID as f32;
+    let cy_lb = (best_y as f32 + 0.5) / SAL_GRID as f32;
+    let cx_orig = ((cx_lb - lx0) / lw.max(1e-6)).clamp(0.0, 1.0);
+    let cy_orig = ((cy_lb - ly0) / lh.max(1e-6)).clamp(0.0, 1.0);
+
+    let wf = orig_w.max(1) as f32;
+    let hf = orig_h.max(1) as f32;
+    let mut side_px = FOVEA_CROP_FRAC * wf.min(hf);
+    if wf.max(hf) <= 2.0 * wf.min(hf) {
+        side_px = side_px.max(0.25 * wf.max(hf));
+    }
+    let hw = (0.5 * side_px / wf).min(0.5);
+    let hh = (0.5 * side_px / hf).min(0.5);
+    let c_x = cx_orig.clamp(hw, 1.0 - hw);
+    let c_y = cy_orig.clamp(hh, 1.0 - hh);
+    let crop_orig = [c_x - hw, c_y - hh, c_x + hw, c_y + hh];
+    let crop_lb = [
+        (lx0 + crop_orig[0] * lw).clamp(0.0, 1.0),
+        (ly0 + crop_orig[1] * lh).clamp(0.0, 1.0),
+        (lx0 + crop_orig[2] * lw).clamp(0.0, 1.0),
+        (ly0 + crop_orig[3] * lh).clamp(0.0, 1.0),
+    ];
+    ([cx_orig, cy_orig], crop_orig, crop_lb)
+}
+
+fn crop_rgba_fovea_to_nchw_f32(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    crop_orig: [f32; 4],
+) -> Vec<f32> {
+    let sw = width.max(1) as usize;
+    let sh = height.max(1) as usize;
+    let x0 = ((crop_orig[0] * sw as f32).round() as usize).min(sw - 1);
+    let y0 = ((crop_orig[1] * sh as f32).round() as usize).min(sh - 1);
+    let x1 = ((crop_orig[2] * sw as f32).round() as usize).clamp(x0 + 1, sw);
+    let y1 = ((crop_orig[3] * sh as f32).round() as usize).clamp(y0 + 1, sh);
+    let cw = (x1 - x0) as f32;
+    let ch = (y1 - y0) as f32;
+    let plane = FOVEA_PATCH_SIZE * FOVEA_PATCH_SIZE;
+    let mut out = vec![0.0f32; 3 * plane];
+
+    for dy in 0..FOVEA_PATCH_SIZE {
+        let fy = (y0 as f32 + (dy as f32 + 0.5) * ch / FOVEA_PATCH_SIZE as f32 - 0.5)
+            .clamp(0.0, (sh - 1) as f32);
+        let sy = fy.round() as usize;
+        for dx in 0..FOVEA_PATCH_SIZE {
+            let fx = (x0 as f32 + (dx as f32 + 0.5) * cw / FOVEA_PATCH_SIZE as f32 - 0.5)
+                .clamp(0.0, (sw - 1) as f32);
+            let sx = fx.round() as usize;
+            let i = (sy * sw + sx) * 4;
+            let a = rgba[i + 3] as f32 / 255.0;
+            let dst = dy * FOVEA_PATCH_SIZE + dx;
+            out[dst] = (rgba[i] as f32 / 255.0) * a;
+            out[plane + dst] = (rgba[i + 1] as f32 / 255.0) * a;
+            out[2 * plane + dst] = (rgba[i + 2] as f32 / 255.0) * a;
+        }
+    }
+    out
+}
+
+fn paste_fovea_to_canvas_rs(f_fov: &[f32], crop_lb: [f32; 4]) -> (Vec<f32>, Vec<f32>) {
+    let plane = SAL_GRID * SAL_GRID;
+    let mut canvas = vec![0.0f32; FOVEA_PERIPH_DIM * plane];
+    let mut mask = vec![0.0f32; plane];
+
+    let x0 = ((crop_lb[0] * SAL_GRID as f32).round() as usize).min(SAL_GRID - 1);
+    let y0 = ((crop_lb[1] * SAL_GRID as f32).round() as usize).min(SAL_GRID - 1);
+    let x1 = ((crop_lb[2] * SAL_GRID as f32).round() as usize).clamp(x0 + 1, SAL_GRID);
+    let y1 = ((crop_lb[3] * SAL_GRID as f32).round() as usize).clamp(y0 + 1, SAL_GRID);
+    let tw = x1 - x0;
+    let th = y1 - y0;
+
+    let src_plane = FOVEA_PATCH_GRID * FOVEA_PATCH_GRID;
+    for ry in 0..th {
+        let wy = (std::f32::consts::PI * (ry as f32 + 1.0) / (th as f32 + 1.0)).sin().powi(2);
+        let sy = (((ry as f32 + 0.5) * FOVEA_PATCH_GRID as f32 / th as f32).floor() as usize)
+            .min(FOVEA_PATCH_GRID - 1);
+        for rx in 0..tw {
+            let wx = (std::f32::consts::PI * (rx as f32 + 1.0) / (tw as f32 + 1.0)).sin().powi(2);
+            let win = (wy * wx).clamp(0.0, 1.0);
+            let sx = (((rx as f32 + 0.5) * FOVEA_PATCH_GRID as f32 / tw as f32).floor() as usize)
+                .min(FOVEA_PATCH_GRID - 1);
+            let dst = (y0 + ry) * SAL_GRID + (x0 + rx);
+            let src = sy * FOVEA_PATCH_GRID + sx;
+            mask[dst] = win;
+            for c in 0..FOVEA_PERIPH_DIM {
+                canvas[c * plane + dst] = f_fov[c * src_plane + src] * win;
+            }
+        }
+    }
+    (canvas, mask)
+}
+
+unsafe fn make_f32_tensor(
+    fns: &OrtFns,
+    mem_info: *mut OrtMemoryInfo,
+    buf: &mut [f32],
+    shape: &[i64],
+) -> Result<*mut OrtValue> {
+    let mut tensor: *mut OrtValue = ptr::null_mut();
+    let st = unsafe {
+        (fns.create_tensor_with_data)(
+            mem_info,
+            buf.as_mut_ptr().cast::<c_void>(),
+            std::mem::size_of_val(buf),
+            shape.as_ptr(),
+            shape.len(),
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            &mut tensor,
+        )
+    };
+    unsafe { fns.check_status(st, "CreateTensorWithData")? };
+    Ok(tensor)
+}
+
+#[allow(clippy::type_complexity)]
+fn run_fovea_observe(
+    mutex: &Mutex<FoveaSessionsInner>,
+    input: &PerceptionInput<'_>,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, [f32; 4], MotionFeeling, Vec<[f32; 2]>)> {
+    let (mut rgb_160, active_box) =
+        resample_rgba_letterbox_to_nchw_f32(input.rgba, input.width, input.height, FOVEA_PERIPH_SIZE)?;
+    let cur_luma = luma_plane_from_nchw(&rgb_160, FOVEA_PERIPH_SIZE);
+
+    let mut inner = mutex
+        .lock()
+        .map_err(|_| PerceptionError("fovea session mutex poisoned".to_string()))?;
+
+    let mean_dl = if inner.state.frame_idx == 0 {
+        0.0f32
+    } else {
+        let sum: f32 = cur_luma
+            .iter()
+            .zip(inner.state.prev_luma.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        sum / cur_luma.len() as f32
+    };
+
+    let is_first = inner.state.frame_idx == 0;
+    let is_cut = !is_first && mean_dl > 0.22;
+    let is_streaming = !is_first && !is_cut && mean_dl > 0.005;
+
+    let mut prev_luma_in = if is_first || is_cut {
+        cur_luma.clone()
+    } else {
+        inner.state.prev_luma.clone()
+    };
+    if is_first || is_cut {
+        inner.state.reset_memory();
+    } else if is_streaming {
+        for v in &mut inner.state.visited {
+            *v *= 0.65;
+        }
+    }
+
+    // 1) Run PeripheralEncoder(rgb_160, prev_luma_160) -> (f_periph, r_periph)
+    let (mut f_periph, mut r_periph) = unsafe {
+        let t_rgb = make_f32_tensor(
+            &inner.fns,
+            inner.mem_info,
+            &mut rgb_160,
+            &[1, 3, FOVEA_PERIPH_SIZE as i64, FOVEA_PERIPH_SIZE as i64],
+        )?;
+        let t_lum = make_f32_tensor(
+            &inner.fns,
+            inner.mem_info,
+            &mut prev_luma_in,
+            &[1, 1, FOVEA_PERIPH_SIZE as i64, FOVEA_PERIPH_SIZE as i64],
+        )?;
+        let in_names = [
+            CString::new("rgb").unwrap(),
+            CString::new("prev_luma").unwrap(),
+        ];
+        let out_names = [
+            CString::new("f_periph").unwrap(),
+            CString::new("r_periph").unwrap(),
+        ];
+        let in_ptrs = [t_rgb as *const OrtValue, t_lum as *const OrtValue];
+        let in_n = [in_names[0].as_ptr(), in_names[1].as_ptr()];
+        let out_n = [out_names[0].as_ptr(), out_names[1].as_ptr()];
+        let mut outs: [*mut OrtValue; 2] = [ptr::null_mut(); 2];
+        let st = (inner.fns.run)(
+            inner.periph,
+            ptr::null(),
+            in_n.as_ptr(),
+            in_ptrs.as_ptr(),
+            2,
+            out_n.as_ptr(),
+            2,
+            outs.as_mut_ptr(),
+        );
+        let res = inner.fns.check_status(st, "Run(periph)").and_then(|_| {
+            let plane = SAL_GRID * SAL_GRID;
+            let fp = copy_output_f32(&inner.fns, outs[0], FOVEA_PERIPH_DIM * plane, "f_periph")?;
+            let rp = copy_output_f32(&inner.fns, outs[1], FOVEA_RET_DIM * plane, "r_periph")?;
+            Ok((fp, rp))
+        });
+        (inner.fns.release_value)(t_rgb);
+        (inner.fns.release_value)(t_lum);
+        for o in &mut outs {
+            if !o.is_null() {
+                (inner.fns.release_value)(*o);
+            }
+        }
+        res?
+    };
+
+    let plane = SAL_GRID * SAL_GRID;
+    let c_in_names = [
+        CString::new("f_periph").unwrap(),
+        CString::new("r_periph").unwrap(),
+        CString::new("f_fov_canvas").unwrap(),
+        CString::new("fov_mask").unwrap(),
+        CString::new("h_in").unwrap(),
+        CString::new("visited_in").unwrap(),
+        CString::new("prev_sal").unwrap(),
+    ];
+    let c_out_names = [
+        CString::new("sal_probs").unwrap(),
+        CString::new("driver_maps").unwrap(),
+        CString::new("dens_pred").unwrap(),
+        CString::new("h_out").unwrap(),
+        CString::new("visited_out").unwrap(),
+    ];
+    let p_in_name = CString::new("fov_rgb").unwrap();
+    let p_out_name = CString::new("f_fov").unwrap();
+
+    let run_cortex_step = |inn: &FoveaSessionsInner,
+                           fp: &mut [f32],
+                           rp: &mut [f32],
+                           fov_c: &mut [f32],
+                           fov_m: &mut [f32],
+                           h_in: &mut [f32],
+                           vis_in: &mut [f32],
+                           ps: &mut [f32]|
+     -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+        unsafe {
+            let sg = SAL_GRID as i64;
+            let t0 = make_f32_tensor(&inn.fns, inn.mem_info, fp, &[1, FOVEA_PERIPH_DIM as i64, sg, sg])?;
+            let t1 = make_f32_tensor(&inn.fns, inn.mem_info, rp, &[1, FOVEA_RET_DIM as i64, sg, sg])?;
+            let t2 = make_f32_tensor(&inn.fns, inn.mem_info, fov_c, &[1, FOVEA_PERIPH_DIM as i64, sg, sg])?;
+            let t3 = make_f32_tensor(&inn.fns, inn.mem_info, fov_m, &[1, 1, sg, sg])?;
+            let t4 = make_f32_tensor(&inn.fns, inn.mem_info, h_in, &[1, FOVEA_CORTEX_DIM as i64, sg, sg])?;
+            let t5 = make_f32_tensor(&inn.fns, inn.mem_info, vis_in, &[1, 1, sg, sg])?;
+            let t6 = make_f32_tensor(&inn.fns, inn.mem_info, ps, &[1, 1, sg, sg])?;
+            let in_ptrs = [t0, t1, t2, t3, t4, t5, t6].map(|p| p as *const OrtValue);
+            let in_n = c_in_names.each_ref().map(|s| s.as_ptr());
+            let out_n = c_out_names.each_ref().map(|s| s.as_ptr());
+            let mut outs: [*mut OrtValue; 5] = [ptr::null_mut(); 5];
+            let st = (inn.fns.run)(
+                inn.cortex,
+                ptr::null(),
+                in_n.as_ptr(),
+                in_ptrs.as_ptr(),
+                7,
+                out_n.as_ptr(),
+                5,
+                outs.as_mut_ptr(),
+            );
+            let res = inn.fns.check_status(st, "Run(cortex)").and_then(|_| {
+                Ok((
+                    copy_output_f32(&inn.fns, outs[0], plane, "sal_probs")?,
+                    copy_output_f32(&inn.fns, outs[1], DRIVER_CHANNELS * plane, "driver_maps")?,
+                    copy_output_f32(&inn.fns, outs[2], DENS_DIM, "dens_pred")?,
+                    copy_output_f32(&inn.fns, outs[3], FOVEA_CORTEX_DIM * plane, "h_out")?,
+                    copy_output_f32(&inn.fns, outs[4], plane, "visited_out")?,
+                ))
+            });
+            for p in [t0, t1, t2, t3, t4, t5, t6] {
+                (inn.fns.release_value)(p);
+            }
+            for o in &mut outs {
+                if !o.is_null() {
+                    (inn.fns.release_value)(*o);
+                }
+            }
+            res
+        }
+    };
+
+    let num_saccades = if is_streaming { 1usize } else { 3usize };
+    let mut horizons = vec![0.0f32; HORIZON_CHANNELS * plane];
+    let mut saccade_pts = Vec::with_capacity(num_saccades);
+
+    // t=0 peripheral glance on static / cut
+    let (mut sal_out, mut drv_out, mut dens_out);
+    if !is_streaming {
+        let mut zf = vec![0.0f32; FOVEA_PERIPH_DIM * plane];
+        let mut zm = vec![0.0f32; plane];
+        let mut h_in = inner.state.h.clone();
+        let mut vis_in = inner.state.visited.clone();
+        let mut ps_in = inner.state.prev_sal.clone();
+        let (s0, d0, de0, h0, v0) =
+            run_cortex_step(&inner, &mut f_periph, &mut r_periph, &mut zf, &mut zm, &mut h_in, &mut vis_in, &mut ps_in)?;
+        inner.state.h = h0;
+        inner.state.visited = v0;
+        inner.state.prev_sal = s0.clone();
+        sal_out = s0;
+        drv_out = d0;
+        dens_out = de0;
+    } else {
+        sal_out = inner.state.prev_sal.clone();
+        drv_out = vec![0.0f32; DRIVER_CHANNELS * plane];
+        dens_out = vec![0.0f32; DENS_DIM];
+    }
+
+    for hop in 0..num_saccades {
+        let (center_orig, crop_orig, crop_lb) = select_next_saccade_rs(
+            &inner.state.prev_sal,
+            &inner.state.visited,
+            active_box,
+            input.width,
+            input.height,
+        );
+        saccade_pts.push(center_orig);
+        let mut fov_rgb = crop_rgba_fovea_to_nchw_f32(input.rgba, input.width, input.height, crop_orig);
+        let f_fov = unsafe {
+            let t_fov = make_f32_tensor(
+                &inner.fns,
+                inner.mem_info,
+                &mut fov_rgb,
+                &[1, 3, FOVEA_PATCH_SIZE as i64, FOVEA_PATCH_SIZE as i64],
+            )?;
+            let in_ptrs = [t_fov as *const OrtValue];
+            let in_n = [p_in_name.as_ptr()];
+            let out_n = [p_out_name.as_ptr()];
+            let mut out_ptr: *mut OrtValue = ptr::null_mut();
+            let st = (inner.fns.run)(
+                inner.patch,
+                ptr::null(),
+                in_n.as_ptr(),
+                in_ptrs.as_ptr(),
+                1,
+                out_n.as_ptr(),
+                1,
+                &mut out_ptr,
+            );
+            let res = inner.fns.check_status(st, "Run(patch)").and_then(|_| {
+                copy_output_f32(
+                    &inner.fns,
+                    out_ptr,
+                    FOVEA_PERIPH_DIM * FOVEA_PATCH_GRID * FOVEA_PATCH_GRID,
+                    "f_fov",
+                )
+            });
+            (inner.fns.release_value)(t_fov);
+            if !out_ptr.is_null() {
+                (inner.fns.release_value)(out_ptr);
+            }
+            res?
+        };
+        let (mut fov_canvas, mut fov_mask) = paste_fovea_to_canvas_rs(&f_fov, crop_lb);
+        let mut h_in = inner.state.h.clone();
+        let mut vis_in = inner.state.visited.clone();
+        let mut ps_in = inner.state.prev_sal.clone();
+        let (sk, dk, dek, hk, vk) = run_cortex_step(
+            &inner,
+            &mut f_periph,
+            &mut r_periph,
+            &mut fov_canvas,
+            &mut fov_mask,
+            &mut h_in,
+            &mut vis_in,
+            &mut ps_in,
+        )?;
+        inner.state.h = hk;
+        inner.state.visited = vk;
+        inner.state.prev_sal = sk.clone();
+        if !is_streaming && hop < HORIZON_CHANNELS {
+            horizons[hop * plane..(hop + 1) * plane].copy_from_slice(&sk);
+        }
+        sal_out = sk;
+        drv_out = dk;
+        dens_out = dek;
+    }
+
+    if is_streaming {
+        for ch in 0..HORIZON_CHANNELS {
+            horizons[ch * plane..(ch + 1) * plane].copy_from_slice(&sal_out);
+        }
+    }
+
+    let new_peak = saccade_pts.first().copied();
+    let whiplash_pct = if is_cut
+        && let (Some(prev), Some(cur)) = (inner.state.prev_peak_xy, new_peak)
+    {
+        let dx = cur[0] - prev[0];
+        let dy = cur[1] - prev[1];
+        ((dx * dx + dy * dy).sqrt() / std::f32::consts::SQRT_2 * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    } else {
+        0
+    };
+    inner.state.prev_peak_xy = new_peak;
+    inner.state.prev_luma = cur_luma;
+    inner.state.frame_idx += 1;
+
+    let status = if is_cut {
+        "scene_cut"
+    } else if is_streaming {
+        "streaming"
+    } else {
+        "static_frame"
+    };
+    let mfeel = MotionFeeling {
+        status: status.to_string(),
+        delta_pct: (mean_dl * 100.0).round().clamp(0.0, 100.0) as u8,
+        whiplash_pct,
+        moving_regions: Vec::new(),
+        unread_regions: Vec::new(),
+        dead_zone: false,
+        saccades: Vec::new(),
+    };
+
+    Ok((sal_out, drv_out, dens_out, horizons, active_box, mfeel, saccade_pts))
 }
 
 #[cfg(test)]
@@ -1086,9 +1789,13 @@ mod tests {
             "expected chroma_pop driver C, got {:?} (regions: {:?})",
             chroma.driver, snap.regions
         );
-        if backend.has_horizons {
+        if backend.has_horizons() {
             let h = snap.horizons.as_ref().expect("expected temporal horizons");
             assert!(!h.h1s.is_empty() && !h.h3s.is_empty() && !h.h7s.is_empty(), "{h:?}");
+        }
+        if backend.is_fovea() {
+            let m = snap.motion_feel.as_ref().expect("expected motion feel");
+            assert!(!m.saccades.is_empty(), "{m:?}");
         }
     }
 }

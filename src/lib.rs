@@ -262,6 +262,22 @@ pub struct TemporalHorizons {
     pub h7s: Vec<(String, u8)>,
 }
 
+/// Real-time streaming video/motion diagnostics from the biomimetic eye.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MotionFeeling {
+    pub status: String,
+    pub delta_pct: u8,
+    pub whiplash_pct: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moving_regions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_regions: Vec<String>,
+    #[serde(default)]
+    pub dead_zone: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saccades: Vec<String>,
+}
+
 /// Directed transition probability between two regions in the attention graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanpathTransition {
@@ -309,6 +325,8 @@ pub struct PerceptionSnapshot {
     pub hierarchy_feel: HierarchyFeeling,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizons: Option<TemporalHorizons>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_feel: Option<MotionFeeling>,
 }
 
 /// Compact incremental diff between two [`PerceptionSnapshot`] versions.
@@ -1467,6 +1485,7 @@ impl PerceptionPort for ClassicalPerceptionBackend {
             color_feel,
             hierarchy_feel,
             horizons: None,
+            motion_feel: None,
         })
     }
 }
@@ -1853,6 +1872,17 @@ pub fn extract_perception_flags(snapshot: &PerceptionSnapshot) -> Vec<String> {
             push_unique(&mut flags, format!("!CLUT:{id}"));
         }
     }
+    if let Some(m) = &snapshot.motion_feel {
+        if m.whiplash_pct >= 45 {
+            push_unique(&mut flags, "!WHIPLASH".to_string());
+        }
+        for id in m.unread_regions.iter().take(2) {
+            push_unique(&mut flags, format!("!UNREAD:{id}"));
+        }
+        if m.dead_zone {
+            push_unique(&mut flags, "!DEAD_ZONE".to_string());
+        }
+    }
     flags
 }
 
@@ -2054,10 +2084,25 @@ pub fn format_aspect_payload(
                 );
             }
             "motion" => {
-                obj.insert(
-                    "motion".to_string(),
-                    json!({ "status": "static_frame", "segs": [] }),
-                );
+                if let Some(m) = &snapshot.motion_feel {
+                    obj.insert(
+                        "motion".to_string(),
+                        json!({
+                            "status": m.status,
+                            "delta": m.delta_pct,
+                            "whiplash": m.whiplash_pct,
+                            "moving": m.moving_regions,
+                            "unread": m.unread_regions,
+                            "deadZone": m.dead_zone,
+                            "saccades": m.saccades,
+                        }),
+                    );
+                } else {
+                    obj.insert(
+                        "motion".to_string(),
+                        json!({ "status": "static_frame", "segs": [] }),
+                    );
+                }
             }
             "horizons" => {
                 if let Some(h) = &snapshot.horizons {
@@ -2270,6 +2315,7 @@ mod tests {
                 color_feel: ColorFeeling::default(),
                 hierarchy_feel: HierarchyFeeling::default(),
                 horizons: None,
+                motion_feel: None,
             }
         };
 
@@ -2533,10 +2579,21 @@ mod tests {
                 h3s: vec![("headline".to_string(), 60), ("sticker".to_string(), 40)],
                 h7s: vec![("headline".to_string(), 58), ("sticker".to_string(), 42)],
             }),
+            motion_feel: Some(MotionFeeling {
+                status: "scene_cut".to_string(),
+                delta_pct: 38,
+                whiplash_pct: 62,
+                moving_regions: vec!["sticker".to_string()],
+                unread_regions: vec!["headline".to_string()],
+                dead_zone: false,
+                saccades: vec!["sticker".to_string(), "headline".to_string()],
+            }),
         };
 
         let flags = extract_perception_flags(&snap);
         assert!(flags.contains(&"!1S_MISS:sticker>headline".to_string()), "{flags:?}");
+        assert!(flags.contains(&"!WHIPLASH".to_string()), "{flags:?}");
+        assert!(flags.contains(&"!UNREAD:headline".to_string()), "{flags:?}");
 
         let decision = ObservationDecision {
             level: "L2".to_string(),
@@ -2549,14 +2606,21 @@ mod tests {
             snapshot: None,
             roi_hint: None,
         };
-        let payload = format_aspect_payload(&decision, &snap, &parsed, None, false);
+        let motion_aspects = parse_aspects(Some(&json!(["gaze", "horizons", "motion"]))).unwrap();
+        let payload = format_aspect_payload(&decision, &snap, &motion_aspects, None, false);
         assert_eq!(payload["horizons"]["1s"][0], json!(["sticker", 55]));
         assert_eq!(payload["horizons"]["3s"][0], json!(["headline", 60]));
         assert_eq!(payload["horizons"]["7s"][0], json!(["headline", 58]));
+        assert_eq!(payload["motion"]["status"], "scene_cut");
+        assert_eq!(payload["motion"]["whiplash"], 62);
+        assert_eq!(payload["motion"]["moving"][0], "sticker");
+        assert_eq!(payload["motion"]["saccades"][0], "sticker");
 
         let mut no_hor = snap.clone();
         no_hor.horizons = None;
-        let payload_unavail = format_aspect_payload(&decision, &no_hor, &parsed, None, false);
+        no_hor.motion_feel = None;
+        let payload_unavail = format_aspect_payload(&decision, &no_hor, &motion_aspects, None, false);
         assert_eq!(payload_unavail["horizons"]["status"], "unavailable");
+        assert_eq!(payload_unavail["motion"]["status"], "static_frame");
     }
 }
