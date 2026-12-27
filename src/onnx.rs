@@ -1094,6 +1094,57 @@ fn pool_horizon_rankings(
     }
 }
 
+fn synthesize_spatial_zone_regions_onnx(
+    sal_probs: &[f32],
+    driver_maps: &[f32],
+    max_sal_global: f32,
+    active_box: [f32; 4],
+    use_letterbox: bool,
+    grid: &WorkingGrid,
+    excluded_boxes: &[[f32; 4]],
+) -> (Vec<RegionObservation>, Vec<(String, [f32; 4])>) {
+    const ZONES: [&str; 9] = ["TL", "TC", "TR", "ML", "MC", "MR", "BL", "BC", "BR"];
+    let mut regions = Vec::new();
+    let mut pool_boxes = Vec::new();
+    let third = 1.0f32 / 3.0f32;
+
+    for row in 0..3 {
+        for col in 0..3 {
+            let zi = row * 3 + col;
+            let bbox = [col as f32 * third, row as f32 * third, third, third];
+            let cx = bbox[0] + bbox[2] * 0.5;
+            let cy = bbox[1] + bbox[3] * 0.5;
+            if excluded_boxes
+                .iter()
+                .any(|b| cx >= b[0] && cx <= b[0] + b[2] && cy >= b[1] && cy <= b[1] + b[3])
+            {
+                continue;
+            }
+            let pool_box = if use_letterbox {
+                map_bbox_to_letterbox(bbox, active_box)
+            } else {
+                bbox
+            };
+            let (raw_weight, _variance, _peak_ratio, driver) =
+                pool_onnx_region(pool_box, sal_probs, driver_maps, max_sal_global);
+            let density = region_edge_clutter_density(grid, bbox);
+            let id = format!("zone:{}", ZONES[zi]);
+            pool_boxes.push((id.clone(), pool_box));
+            regions.push(make_region(
+                id,
+                "zone",
+                bbox,
+                raw_weight,
+                density,
+                "isotropic",
+                driver,
+            ));
+        }
+    }
+
+    (regions, pool_boxes)
+}
+
 impl PerceptionPort for OnnxPerceptionBackend {
     fn backend(&self) -> &'static str {
         "jiangtun-onnx-v1"
@@ -1144,10 +1195,17 @@ impl PerceptionPort for OnnxPerceptionBackend {
         let total_layers = input.layers.len();
         let mut regions: Vec<RegionObservation> = Vec::new();
         let mut region_pool_boxes: Vec<(String, [f32; 4])> = Vec::new();
+        let mut excluded_boxes: Vec<[f32; 4]> = Vec::new();
+        let mut has_baked_plate = false;
         for (idx, layer) in input.layers.iter().enumerate() {
             let Some(bbox) = clipped_norm_bbox(layer, canvas_w, canvas_h) else {
                 continue;
             };
+            let is_baked_plate = layer.is_media && (bbox[2] * bbox[3]) >= 0.92;
+            if is_baked_plate {
+                has_baked_plate = true;
+                continue;
+            }
             let pool_box = if use_letterbox {
                 map_bbox_to_letterbox(bbox, active_box)
             } else {
@@ -1171,6 +1229,7 @@ impl PerceptionPort for OnnxPerceptionBackend {
             } else {
                 layer.id.clone()
             };
+            excluded_boxes.push(bbox);
             region_pool_boxes.push((id.clone(), pool_box));
             regions.push(make_region(
                 id,
@@ -1183,6 +1242,21 @@ impl PerceptionPort for OnnxPerceptionBackend {
             ));
         }
 
+        let used_zone_fallback = has_baked_plate || regions.is_empty();
+        if used_zone_fallback {
+            let (zone_regions, zone_pool_boxes) = synthesize_spatial_zone_regions_onnx(
+                &sal_probs,
+                &driver_maps,
+                max_sal_global,
+                active_box,
+                use_letterbox,
+                &grid,
+                &excluded_boxes,
+            );
+            regions.extend(zone_regions);
+            region_pool_boxes.extend(zone_pool_boxes);
+        }
+
         let total_weight: f32 = regions.iter().map(|r| r.weight).sum();
         if total_weight > 1e-6 {
             for r in &mut regions {
@@ -1193,6 +1267,36 @@ impl PerceptionPort for OnnxPerceptionBackend {
             for r in &mut regions {
                 r.weight = 0.0;
                 r.weight_pct = 0;
+            }
+        }
+
+        if used_zone_fallback {
+            let kept: Vec<RegionObservation> = regions
+                .iter()
+                .filter(|r| r.kind != "zone" || r.weight_pct >= 6)
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                regions = kept;
+            } else {
+                regions.sort_by(|a, b| {
+                    b.weight
+                        .partial_cmp(&a.weight)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                regions.truncate(3);
+            }
+            let kept_ids: std::collections::HashSet<&str> =
+                regions.iter().map(|r| r.id.as_str()).collect();
+            region_pool_boxes.retain(|(id, _)| kept_ids.contains(id.as_str()));
+
+            let renorm_total: f32 = regions.iter().map(|r| r.weight).sum();
+            if renorm_total > 1e-6 {
+                for r in &mut regions {
+                    r.weight = round4(r.weight / renorm_total);
+                    r.weight_pct = pct_u8(r.weight);
+                }
             }
         }
 
@@ -1847,5 +1951,71 @@ mod tests {
             let m = snap.motion_feel.as_ref().expect("expected motion feel");
             assert!(!m.saccades.is_empty(), "{m:?}");
         }
+    }
+
+    #[test]
+    fn baked_full_canvas_plate_synthesizes_spatial_zones_instead_of_single_100pct() {
+        let (w, h) = (180u32, 180u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x10, 0x14, 0x1C, 0xFF]);
+        }
+        fill_rect(&mut rgba, w, h, 70, 12, 40, 40, [0xFF, 0xF0, 0xE0]);
+        fill_rect(&mut rgba, w, h, 130, 130, 36, 36, [0xFF, 0x45, 0x25]);
+
+        let grid = WorkingGrid::from_rgba(&rgba, w, h).unwrap();
+        let plane = SAL_GRID * SAL_GRID;
+        let mut sal = vec![0.0005f32; plane];
+        let mut drv = vec![0.0f32; DRIVER_CHANNELS * plane];
+        // Peak in TC (col 1, row 0) and BR (col 2, row 2).
+        sal[3 * SAL_GRID + 15] = 0.45;
+        drv[3 * SAL_GRID + 15] = 1.0; // L
+        sal[26 * SAL_GRID + 26] = 0.30;
+        drv[plane + 26 * SAL_GRID + 26] = 1.0; // C
+
+        let (zones, pool_boxes) = synthesize_spatial_zone_regions_onnx(
+            &sal,
+            &drv,
+            0.45,
+            [0.0, 0.0, 1.0, 1.0],
+            false,
+            &grid,
+            &[],
+        );
+        assert_eq!(zones.len(), 9);
+        assert_eq!(pool_boxes.len(), 9);
+        let tc = zones.iter().find(|r| r.id == "zone:TC").expect("zone:TC");
+        let br = zones.iter().find(|r| r.id == "zone:BR").expect("zone:BR");
+        assert!(tc.weight > br.weight, "TC should lead BR");
+        assert_eq!(tc.driver, "L");
+        assert_eq!(br.driver, "C");
+    }
+
+    #[test]
+    fn baked_plate_plus_passb_overlay_preserves_overlay_and_uncovered_zones() {
+        let (w, h) = (180u32, 180u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x10, 0x14, 0x1C, 0xFF]);
+        }
+        let grid = WorkingGrid::from_rgba(&rgba, w, h).unwrap();
+        let plane = SAL_GRID * SAL_GRID;
+        let sal = vec![1.0 / plane as f32; plane];
+        let drv = vec![0.0f32; DRIVER_CHANNELS * plane];
+
+        // Cover BR with a Pass-B glass overlay.
+        let excluded = [[0.67f32, 0.67, 0.30, 0.30]];
+        let (zones, _) = synthesize_spatial_zone_regions_onnx(
+            &sal,
+            &drv,
+            1.0 / plane as f32,
+            [0.0, 0.0, 1.0, 1.0],
+            false,
+            &grid,
+            &excluded,
+        );
+        assert_eq!(zones.len(), 8);
+        assert!(zones.iter().all(|r| r.id != "zone:BR"));
+        assert!(zones.iter().any(|r| r.id == "zone:TC"));
     }
 }

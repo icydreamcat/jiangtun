@@ -1374,9 +1374,10 @@ impl PerceptionPort for ClassicalPerceptionBackend {
 
             let is_full_canvas_media =
                 layer.is_media && (layer.w * layer.h) >= 0.92 * (canvas_w * canvas_h).max(1.0);
-            if !is_full_canvas_media {
-                covered_bboxes.push(bbox);
+            if is_full_canvas_media {
+                continue;
             }
+            covered_bboxes.push(bbox);
 
             regions.push(make_region(
                 id,
