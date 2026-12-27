@@ -35,8 +35,9 @@ const FOVEA_PATCH_GRID: usize = 12;
 const FOVEA_PERIPH_DIM: usize = 96;
 const FOVEA_RET_DIM: usize = 48;
 const FOVEA_CORTEX_DIM: usize = 64;
-const FOVEA_CROP_FRAC: f32 = 0.40;
-const FOVEA_IOR_STRENGTH: f32 = 0.85;
+const FOVEA_CROP_FRAC: f32 = 0.30;
+const FOVEA_IOR_STRENGTH: f32 = 0.95;
+const FOVEA_REPULSION_SIGMA: f32 = 0.16;
 const LETTERBOX_PAD_VALUE: f32 = 20.0 / 255.0;
 const INPUT_CHANNELS: usize = 3;
 const SAL_GRID: usize = 32;
@@ -1258,20 +1259,35 @@ fn select_next_saccade_rs(
     active_box: [f32; 4],
     orig_w: u32,
     orig_h: u32,
+    prev_centers_orig: &[[f32; 2]],
 ) -> ([f32; 2], [f32; 4], [f32; 4]) {
     let [lx0, ly0, lw, lh] = active_box;
     let gx0 = ((lx0 * SAL_GRID as f32).floor() as usize).min(SAL_GRID - 1);
     let gy0 = ((ly0 * SAL_GRID as f32).floor() as usize).min(SAL_GRID - 1);
     let gx1 = (((lx0 + lw) * SAL_GRID as f32).ceil() as usize).clamp(gx0 + 1, SAL_GRID);
     let gy1 = (((ly0 + lh) * SAL_GRID as f32).ceil() as usize).clamp(gy0 + 1, SAL_GRID);
+    let inv_2s2 = 1.0 / (2.0 * FOVEA_REPULSION_SIGMA * FOVEA_REPULSION_SIGMA);
 
     let mut best_score = f32::NEG_INFINITY;
     let mut best_x = gx0;
     let mut best_y = gy0;
     for y in gy0..gy1 {
+        let cy_g = (((y as f32 + 0.5) / SAL_GRID as f32) - ly0) / lh.max(1e-6);
+        let oy_g = cy_g.clamp(0.0, 1.0);
         for x in gx0..gx1 {
             let idx = y * SAL_GRID + x;
-            let sc = sal_32[idx].max(0.0) * (1.0 - FOVEA_IOR_STRENGTH * visited_32[idx].clamp(0.0, 1.0));
+            let mut sc =
+                sal_32[idx].max(0.0) * (1.0 - FOVEA_IOR_STRENGTH * visited_32[idx].clamp(0.0, 1.0));
+            if !prev_centers_orig.is_empty() {
+                let ox_g = ((((x as f32 + 0.5) / SAL_GRID as f32) - lx0) / lw.max(1e-6)).clamp(0.0, 1.0);
+                let mut rep = 1.0f32;
+                for pc in prev_centers_orig {
+                    let dx = ox_g - pc[0];
+                    let dy = oy_g - pc[1];
+                    rep *= 1.0 - 0.90 * (-(dx * dx + dy * dy) * inv_2s2).exp();
+                }
+                sc *= rep;
+            }
             if sc > best_score {
                 best_score = sc;
                 best_x = x;
@@ -1562,9 +1578,9 @@ fn run_fovea_observe(
         }
     };
 
-    let num_saccades = if is_streaming { 1usize } else { 3usize };
+    let max_saccades = if is_streaming { 1usize } else { 5usize };
     let mut horizons = vec![0.0f32; HORIZON_CHANNELS * plane];
-    let mut saccade_pts = Vec::with_capacity(num_saccades);
+    let mut saccade_pts = Vec::with_capacity(max_saccades);
 
     // t=0 peripheral glance on static / cut
     let (mut sal_out, mut drv_out, mut dens_out);
@@ -1588,13 +1604,14 @@ fn run_fovea_observe(
         dens_out = vec![0.0f32; DENS_DIM];
     }
 
-    for hop in 0..num_saccades {
+    for hop in 0..max_saccades {
         let (center_orig, crop_orig, crop_lb) = select_next_saccade_rs(
             &inner.state.prev_sal,
             &inner.state.visited,
             active_box,
             input.width,
             input.height,
+            &saccade_pts,
         );
         saccade_pts.push(center_orig);
         let mut fov_rgb = crop_rgba_fovea_to_nchw_f32(input.rgba, input.width, input.height, crop_orig);
@@ -1647,15 +1664,32 @@ fn run_fovea_observe(
             &mut vis_in,
             &mut ps_in,
         )?;
+        let l1_delta: f32 = sk
+            .iter()
+            .zip(inner.state.prev_sal.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
         inner.state.h = hk;
         inner.state.visited = vk;
         inner.state.prev_sal = sk.clone();
-        if !is_streaming && hop < HORIZON_CHANNELS {
-            horizons[hop * plane..(hop + 1) * plane].copy_from_slice(&sk);
+        if !is_streaming {
+            if hop == 0 {
+                horizons[0..plane].copy_from_slice(&sk);
+            } else if hop == 1 {
+                horizons[plane..2 * plane].copy_from_slice(&sk);
+            }
+            if hop >= 2 {
+                horizons[2 * plane..3 * plane].copy_from_slice(&sk);
+            }
         }
         sal_out = sk;
         drv_out = dk;
         dens_out = dek;
+        // Adaptive early stopping on static scans: always run >= 3 hops, stop
+        // early once the saliency map converges (L1 delta < 0.025).
+        if !is_streaming && hop >= 2 && l1_delta < 0.025 {
+            break;
+        }
     }
 
     if is_streaming {

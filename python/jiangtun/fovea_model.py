@@ -29,7 +29,9 @@ SAL_GRID = 32
 CORTEX_DIM = 64
 PERIPH_DIM = 96
 RET_DIM = 48
-FOVEA_CROP_FRAC = 0.40
+FOVEA_CROP_FRAC = 0.30
+FOVEA_IOR_STRENGTH = 0.95
+FOVEA_REPULSION_SIGMA = 0.16
 
 
 # ---------------------------------------------------------------------------
@@ -43,9 +45,15 @@ def select_next_saccade_np(
     orig_wh: tuple[int, int],
     size: int = PERIPH_SIZE,
     crop_frac: float = FOVEA_CROP_FRAC,
-    ior_strength: float = 0.85,
+    ior_strength: float = FOVEA_IOR_STRENGTH,
+    prev_centers_orig: Sequence[tuple[float, float]] | None = None,
+    repulsion_sigma: float = FOVEA_REPULSION_SIGMA,
 ) -> tuple[tuple[float, float], tuple[float, float, float, float], tuple[float, float, float, float]]:
     """Select next foveal fixation using explicit Inhibition-of-Return (IOR).
+
+    When ``prev_centers_orig`` is provided, applies an explicit spatial
+    repulsion envelope around previously fixated islands so multi-hop static
+    scans explore distinct regions instead of re-fixating one cluster.
 
     Returns ``((cx_orig, cy_orig), crop_box_orig, crop_box_lb)`` where both
     boxes are normalized ``(x0, y0, x1, y1)`` in ``[0, 1]``.
@@ -70,6 +78,16 @@ def select_next_saccade_np(
 
     masked = np.full_like(sal, -1.0)
     active_score = sal[gy0:gy1, gx0:gx1] * (1.0 - float(ior_strength) * vis[gy0:gy1, gx0:gx1])
+    if prev_centers_orig:
+        yy_g, xx_g = np.mgrid[gy0:gy1, gx0:gx1].astype(np.float32)
+        ox_g = np.clip(((xx_g + 0.5) / float(g) - lx0) / max(1e-6, lw), 0.0, 1.0)
+        oy_g = np.clip(((yy_g + 0.5) / float(g) - ly0) / max(1e-6, lh), 0.0, 1.0)
+        inv_2s2 = 1.0 / (2.0 * max(1e-4, float(repulsion_sigma)) ** 2)
+        rep = np.ones_like(active_score, dtype=np.float32)
+        for pcx, pcy in prev_centers_orig:
+            d2 = (ox_g - float(pcx)) ** 2 + (oy_g - float(pcy)) ** 2
+            rep *= (1.0 - 0.90 * np.exp(-d2 * inv_2s2)).astype(np.float32)
+        active_score = active_score * rep
     masked[gy0:gy1, gx0:gx1] = active_score
 
     flat_idx = int(np.argmax(masked))

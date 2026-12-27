@@ -268,3 +268,110 @@ class DualSaliencyTeacher:
             "agree_cc": round(float(agree), 4),
             "accepted": ok,
         }
+
+    def _predict_deepgaze_sized(self, pil_rgb: Image.Image, max_side: int) -> np.ndarray:
+        """Predict DeepGaze IIE probability map at a custom input ``max_side``."""
+        w, h = pil_rgb.size
+        scale = min(1.0, float(max_side) / float(max(w, h, 1)))
+        nw = max(64, int(round(w * scale / 8.0) * 8))
+        nh = max(64, int(round(h * scale / 8.0) * 8))
+        resized = pil_rgb.resize((nw, nh), Image.BILINEAR)
+        arr = np.asarray(resized, dtype=np.float32)
+        inp = self.torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(self.device)
+        cb = self._get_centerbias(nh, nw)
+        with self.torch.inference_mode():
+            log_den = self.dg_model(inp, cb)
+            if not self.torch.isfinite(log_den).all():
+                return np.full((self.out_grid, self.out_grid), 1.0 / (self.out_grid * self.out_grid), dtype=np.float32)
+            flat = log_den.reshape(1, -1)
+            prob = self.torch.softmax(flat, dim=-1).reshape(nh, nw).cpu().numpy().astype(np.float32)
+        pil_p = Image.fromarray(peak_normalize_u8(prob), mode="L").resize((self.out_grid, self.out_grid), Image.BILINEAR)
+        return normalize_prob_map(np.asarray(pil_p, dtype=np.float32) / 255.0)
+
+    def predict_deepgaze_tiled(
+        self,
+        pil_rgb: Image.Image,
+        tile_frac: float = 0.58,
+        tile_max_side: int = 384,
+    ) -> np.ndarray:
+        """Run ``DeepGaze IIE`` on 2x2 overlapping high-res tiles and stitch to ``out_grid``."""
+        w, h = pil_rgb.size
+        g = self.out_grid
+        f = float(np.clip(tile_frac, 0.50, 0.75))
+        s = 1.0 - f
+        tiles = [
+            (0.0, 0.0, f, f),
+            (s, 0.0, 1.0, f),
+            (0.0, s, f, 1.0),
+            (s, s, 1.0, 1.0),
+        ]
+        acc = np.zeros((g, g), dtype=np.float32)
+        wsum = np.zeros((g, g), dtype=np.float32)
+
+        for x0f, y0f, x1f, y1f in tiles:
+            bx0 = max(0, min(w - 1, int(round(x0f * w))))
+            by0 = max(0, min(h - 1, int(round(y0f * h))))
+            bx1 = max(bx0 + 1, min(w, int(round(x1f * w))))
+            by1 = max(by0 + 1, min(h, int(round(y1f * h))))
+            tile_prob = self._predict_deepgaze_sized(pil_rgb.crop((bx0, by0, bx1, by1)), max_side=tile_max_side)
+            t_max = float(tile_prob.max())
+            t_rel = (tile_prob / max(1e-8, t_max)).astype(np.float32)
+
+            gx0 = max(0, min(g - 1, int(round(x0f * g))))
+            gy0 = max(0, min(g - 1, int(round(y0f * g))))
+            gx1 = max(gx0 + 1, min(g, int(round(x1f * g))))
+            gy1 = max(gy0 + 1, min(g, int(round(y1f * g))))
+            tw, th = gx1 - gx0, gy1 - gy0
+
+            t_pil = Image.fromarray(np.clip(np.round(t_rel * 255.0), 0, 255).astype(np.uint8), mode="L")
+            t_patch = np.asarray(t_pil.resize((tw, th), Image.BILINEAR), dtype=np.float32) / 255.0
+            wy = np.hanning(th + 2)[1:-1].astype(np.float32)
+            wx = np.hanning(tw + 2)[1:-1].astype(np.float32)
+            win = np.outer(wy, wx)
+            win = np.clip(win / max(1e-6, float(win.max())), 0.15, 1.0)
+            acc[gy0:gy1, gx0:gx1] += t_patch * win
+            wsum[gy0:gy1, gx0:gx1] += win
+
+        stitched = acc / np.maximum(wsum, 1e-6)
+        return normalize_prob_map(stitched)
+
+    def distill_complex_tiled(
+        self,
+        pil_rgb: Image.Image,
+        text_boxes: Sequence[tuple[float, float, float, float] | tuple[float, float, float, float, float]] | None = None,
+        global_max_side: int = 512,
+        tile_max_side: int = 384,
+    ) -> dict[str, Any]:
+        """Multi-round high-res teacher for complex graphic compositing (``K=5`` hops).
+
+        Returns progressive targets:
+        - ``h1_prob``: sharpened global DeepGaze (first-glance dominant anchors)
+        - ``h3_prob``: mid-round blend of global + 2x2 tiled DeepGaze + design teacher
+        - ``fused_prob`` (``h7``): full high-res 2x2 tiled + global + design + optional PSD boxes
+        """
+        p_dg_g = self._predict_deepgaze_sized(pil_rgb, max_side=global_max_side)
+        p_dg_t = self.predict_deepgaze_tiled(pil_rgb, tile_frac=0.58, tile_max_side=tile_max_side)
+        p_des = self.predict_design_teacher(pil_rgb)
+        b_prior = rasterize_box_prior(text_boxes, grid=self.out_grid) if text_boxes else None
+
+        agree = pearson_cc(p_dg_g, p_des)
+        h1_prob = normalize_prob_map(np.power(np.maximum(p_dg_g, 0.0), 1.30))
+        h3_prob = normalize_prob_map(0.55 * p_dg_g + 0.30 * p_dg_t + 0.15 * p_des)
+        base_h7 = 0.40 * p_dg_g + 0.42 * p_dg_t + 0.18 * p_des
+        if b_prior is not None:
+            fused = normalize_prob_map(0.92 * base_h7 + 0.08 * b_prior)
+        else:
+            fused = normalize_prob_map(base_h7)
+
+        ok = math.isfinite(agree) and agree >= min(0.15, self.min_agree_cc)
+        return {
+            "h1_prob": h1_prob,
+            "h3_prob": h3_prob,
+            "fused_prob": fused,
+            "dg_global": p_dg_g,
+            "dg_tiled": p_dg_t,
+            "des_prob": p_des,
+            "box_prior": b_prior,
+            "agree_cc": round(float(agree), 4),
+            "accepted": ok,
+        }
