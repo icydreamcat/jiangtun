@@ -27,37 +27,140 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from adapters.saliency_teacher import normalize_prob_map, pearson_cc
-from adapters.train_v13_stream import (
-    DEFAULT_OUT_ROOT,
-    DEFAULT_V12_CKPT,
-    _inject_local_edit,
-    _load_sample,
-    _make_simple_layout,
-    _make_target_lb,
-    _paste_diff,
-    _sal_loss,
-)
-from adapters.train_v6_pipelined import DEFAULT_BILI_CACHE, DEFAULT_STATIC_CACHE, _load_bili_clip
-from jiangtun.fovea_model import crop_fovea_pil
-from jiangtun.stream_v4 import STREAM_SAL_GRID
 from jiangtun.stream_v7_unified import (
     FEEDBACK_CH,
+    STREAM_SAL_GRID,
     V7_RET_SIZE,
     FieldFeedback,
     argmax_gaze_to_boxes_np,
     build_stream_v7_net,
+    crop_fovea_pil,
+    letterbox_heatmap_np,
+    letterbox_rgb_pil,
     make_empty_field_feedback,
     make_feedback_from_out,
     migrate_v12_to_v7,
+    unletterbox_saliency_np,
 )
-from jiangtun.v2_model import letterbox_rgb_pil, unletterbox_saliency_np
 
+DEFAULT_V12_CKPT = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v12_complex_fovea\best_v12_complex.pt")
+DEFAULT_STATIC_CACHE = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v13_stream\teacher_cache")
+DEFAULT_BILI_CACHE = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v14_pipelined\bili_video_cache")
 DEFAULT_V15_DIR = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v15_unified_field")
 DEFAULT_PAN_CACHE = DEFAULT_V15_DIR / "pan_cache"
 CAPACITY_B = 0.52
+
+
+def _load_bili_clip(rec: dict[str, Any]) -> list[tuple[Image.Image, np.ndarray, float]]:
+    out = []
+    for f in rec["frames"]:
+        with Image.open(f["img"]) as im:
+            pil = im.convert("RGB").copy()
+        z = np.load(f["npz"])
+        out.append((pil, z["sal"].astype(np.float32), float(z["motion_mag"])))
+    return out
+
+
+def _load_sample(entry: dict[str, str]) -> tuple[Image.Image, np.ndarray, np.ndarray, np.ndarray]:
+    pil = Image.open(entry["img"]).convert("RGB")
+    z = np.load(entry["npz"])
+    return pil, z["h1"], z["h3"], z["h7"]
+
+
+def _make_simple_layout(seed: int, size: tuple[int, int] = (480, 640)) -> tuple[Image.Image, np.ndarray, np.ndarray, np.ndarray]:
+    rng = random.Random(seed)
+    w, h = size
+    dark = rng.random() < 0.65
+    bg = (rng.randint(12, 28), rng.randint(16, 36), rng.randint(24, 48)) if dark else (
+        rng.randint(228, 245), rng.randint(224, 240), rng.randint(215, 232)
+    )
+    img = Image.new("RGB", (w, h), bg)
+    draw = ImageDraw.Draw(img)
+    palette = [(238, 86, 52), (242, 186, 62), (76, 194, 238), (245, 240, 230)] if dark else [
+        (20, 28, 46), (205, 48, 38), (28, 96, 188), (226, 148, 32)
+    ]
+    n_obj = rng.choice([2, 2, 3])
+    g = STREAM_SAL_GRID
+    yy, xx = np.mgrid[0:g, 0:g].astype(np.float32)
+    xn, yn = (xx + 0.5) / g, (yy + 0.5) / g
+    h1_map = np.zeros((g, g), dtype=np.float32)
+    h7_map = np.zeros((g, g), dtype=np.float32)
+    for i in range(n_obj):
+        bw = rng.uniform(0.18, 0.34) if i == 0 else rng.uniform(0.10, 0.22)
+        bh = rng.uniform(0.14, 0.26) if i == 0 else rng.uniform(0.08, 0.16)
+        cx, cy = rng.uniform(0.18, 0.82), rng.uniform(0.18, 0.82)
+        x0, y0 = int((cx - bw / 2) * w), int((cy - bh / 2) * h)
+        x1, y1 = int((cx + bw / 2) * w), int((cy + bh / 2) * h)
+        col = palette[i % len(palette)]
+        if rng.random() < 0.4:
+            draw.ellipse([x0, y0, x1, y1], fill=col)
+        else:
+            draw.rounded_rectangle([x0, y0, x1, y1], radius=8, fill=col)
+        sx, sy = max(0.05, bw * 0.45), max(0.05, bh * 0.45)
+        gauss = np.exp(-0.5 * (((xn - cx) / sx) ** 2 + ((yn - cy) / sy) ** 2)).astype(np.float32)
+        if i == 0:
+            h1_map = np.maximum(h1_map, gauss)
+        h7_map = np.maximum(h7_map, gauss * (1.0 if i == 0 else (0.55 if i == 1 else 0.35)))
+    h1_p = normalize_prob_map(h1_map)
+    h7_p = normalize_prob_map(h7_map)
+    return img, h1_p, normalize_prob_map(0.55 * h1_p + 0.45 * h7_p), h7_p
+
+
+def _inject_local_edit(pil: Image.Image, rng: random.Random) -> tuple[Image.Image, tuple[float, float, float, float]]:
+    w, h = pil.size
+    bw = int(round(w * rng.uniform(0.11, 0.16)))
+    bh = int(round(h * rng.uniform(0.08, 0.13)))
+    corner = rng.choice(["TL", "TR", "BL", "BR"])
+    px, py = int(w * 0.05), int(h * 0.05)
+    x0 = px if "L" in corner else (w - px - bw)
+    y0 = py if "T" in corner else (h - py - bh)
+    x1, y1 = x0 + bw, y0 + bh
+    out = pil.copy()
+    col = rng.choice([(255, 58, 36), (250, 210, 42), (48, 224, 255), (255, 255, 255)])
+    ImageDraw.Draw(out).rounded_rectangle([x0, y0, x1, y1], radius=max(4, min(bw, bh) // 6), fill=col, outline=(12, 16, 24), width=3)
+    return out, (x0 / w, y0 / h, x1 / w, y1 / h)
+
+
+def _make_target_lb(prob_orig: np.ndarray, orig_wh: tuple[int, int], periph_size: int, device: torch.device) -> torch.Tensor:
+    lb = letterbox_heatmap_np(prob_orig, orig_wh, grid=STREAM_SAL_GRID, size=periph_size)
+    return torch.from_numpy(lb).unsqueeze(0).unsqueeze(0).to(device)
+
+
+def _paste_diff(f_fov: torch.Tensor, crop_lb: tuple[float, float, float, float], device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    b, c, _, _ = f_fov.shape
+    canvas = torch.zeros((b, c, STREAM_SAL_GRID, STREAM_SAL_GRID), device=device, dtype=f_fov.dtype)
+    mask = torch.zeros((b, 1, STREAM_SAL_GRID, STREAM_SAL_GRID), device=device, dtype=f_fov.dtype)
+    x0f, y0f, x1f, y1f = crop_lb
+    x0 = max(0, min(STREAM_SAL_GRID - 1, int(round(x0f * STREAM_SAL_GRID))))
+    y0 = max(0, min(STREAM_SAL_GRID - 1, int(round(y0f * STREAM_SAL_GRID))))
+    x1 = max(x0 + 1, min(STREAM_SAL_GRID, int(round(x1f * STREAM_SAL_GRID))))
+    y1 = max(y0 + 1, min(STREAM_SAL_GRID, int(round(y1f * STREAM_SAL_GRID))))
+    tw, th = x1 - x0, y1 - y0
+    wy = torch.hann_window(th + 2, periodic=False, device=device, dtype=f_fov.dtype)[1:-1]
+    wx = torch.hann_window(tw + 2, periodic=False, device=device, dtype=f_fov.dtype)[1:-1]
+    win = wy[:, None] * wx[None, :]
+    win = (win / win.max().clamp(min=1e-6)).view(1, 1, th, tw)
+    canvas[:, :, y0:y1, x0:x1] = F.interpolate(f_fov, size=(th, tw), mode="bilinear", align_corners=False) * win
+    mask[:, :, y0:y1, x0:x1] = win
+    return canvas, mask
+
+
+def _sal_loss(sal_probs: torch.Tensor, target_lb: torch.Tensor) -> torch.Tensor:
+    eps = 1e-7
+    p = sal_probs.clamp(min=eps)
+    t = target_lb.clamp(min=0.0)
+    t = t / t.sum(dim=(1, 2, 3), keepdim=True).clamp(min=eps)
+    kl = (t * (torch.log(t.clamp(min=eps)) - torch.log(p))).sum(dim=(1, 2, 3)).mean()
+    pf = p.flatten(1)
+    tf = t.flatten(1)
+    pf = pf - pf.mean(dim=1, keepdim=True)
+    tf = tf - tf.mean(dim=1, keepdim=True)
+    denom = (pf.square().sum(dim=1) * tf.square().sum(dim=1)).sqrt().clamp(min=eps)
+    cc = (pf * tf).sum(dim=1) / denom
+    return kl + 1.5 * (1.0 - cc.mean())
 
 
 def _prep_rgb_128(pil: Image.Image, device: torch.device) -> torch.Tensor:

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jiangtun"
 version = "0.2.0"
-description = "Lightweight biomimetic streaming visual perception model (Unified Spatiotemporal Field v7, Pipelined v6, Predictive Stream v4) with standard Python API, CLI, and ONNX export."
+description = "Jiangtun v7 Unified Spatiotemporal Field — lightweight biomimetic streaming visual perception model with standard Python API, CLI, and ONNX export."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"

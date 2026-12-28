@@ -27,8 +27,28 @@ import torch
 from PIL import Image
 
 from adapters.saliency_teacher import DualSaliencyTeacher, normalize_prob_map
-from adapters.video_sources import compute_motion_energy_map, find_ffmpeg
-from jiangtun.fovea_model import SAL_GRID
+from jiangtun.stream_v7_unified import STREAM_SAL_GRID as SAL_GRID
+
+
+def find_ffmpeg() -> str:
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise RuntimeError("ffmpeg not found on PATH; required for direct video streaming")
+    return exe
+
+
+def compute_motion_energy_map(prev_rgb: np.ndarray, cur_rgb: np.ndarray, grid: int = SAL_GRID) -> tuple[np.ndarray, float]:
+    p = np.asarray(prev_rgb, dtype=np.float32) / 255.0
+    c = np.asarray(cur_rgb, dtype=np.float32) / 255.0
+    lp = 0.2126 * p[:, :, 0] + 0.7152 * p[:, :, 1] + 0.0722 * p[:, :, 2]
+    lc = 0.2126 * c[:, :, 0] + 0.7152 * c[:, :, 1] + 0.0722 * c[:, :, 2]
+    diff = np.abs(lc - lp)
+    mean_dl = float(diff.mean())
+    pil_d = Image.fromarray(np.clip(diff * 255.0, 0, 255).astype(np.uint8), mode="L").resize((grid, grid), Image.BILINEAR)
+    arr = np.asarray(pil_d, dtype=np.float32) / 255.0
+    s = float(arr.sum())
+    prob = (arr / s) if s > 1e-6 else np.full((grid, grid), 1.0 / (grid * grid), dtype=np.float32)
+    return prob.astype(np.float32), mean_dl
 
 DEFAULT_DESIGN_ONNX = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v8_pro\jiangtun-v8-pro.onnx")
 DEFAULT_CACHE_DIR = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v14_pipelined\bili_video_cache")

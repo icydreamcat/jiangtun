@@ -19,12 +19,13 @@ from typing import Any, Sequence
 import numpy as np
 from PIL import Image
 
-from jiangtun.v2_model import (
-    V2_INPUT_SIZE,
-    V2_SAL_GRID,
+from jiangtun.stream_v7_unified import (
+    STREAM_SAL_GRID as V2_SAL_GRID,
     letterbox_rgb_pil,
     unletterbox_saliency_np,
 )
+
+V2_INPUT_SIZE = 256
 
 
 def normalize_prob_map(arr: np.ndarray, eps: float = 1e-8) -> np.ndarray:

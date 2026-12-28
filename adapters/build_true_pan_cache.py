@@ -21,7 +21,7 @@ import torch
 from PIL import Image
 
 from adapters.saliency_teacher import DualSaliencyTeacher, normalize_prob_map
-from jiangtun.fovea_model import SAL_GRID
+from jiangtun.stream_v7_unified import STREAM_SAL_GRID as SAL_GRID
 
 DEFAULT_STATIC_CACHE = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v13_stream\teacher_cache")
 DEFAULT_DESIGN_ONNX = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v8_pro\jiangtun-v8-pro.onnx")

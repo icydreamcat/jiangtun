@@ -1,52 +1,31 @@
-"""Standard model-package API for Jiangtun (`v7` unified / `v6` pipelined / `v4` stream).
-
-Provides clean, familiar input/output interfaces so users can install `jiangtun`
-and run static images, live frame streams, video clips, save/load checkpoints,
-and export ONNX graphs without touching internal training scripts.
-
-Pure-NumPy imports stay lightweight: `torch` is imported lazily inside model
-construction / inference methods.
-"""
+"""Standard model-package API for Jiangtun v7 (Unified Spatiotemporal Field)."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable
 
 import numpy as np
 from PIL import Image
 
-from .fovea_model import crop_fovea_pil, make_luma_256_np
-from .stream_v4 import (
-    FOVEA_DIM,
-    STREAM_SAL_GRID,
-    build_stream_v4_net,
-    export_stream_v4_onnx,
-    get_stream_tier,
-    paste_stream_fovea_np,
-    select_next_stream_saccade_np,
-)
-from .stream_v6 import (
-    V6_RET_SIZE,
-    BrainFeedback,
-    PipelinedJiangtunRuntime,
-    build_stream_v6_net,
-    make_empty_feedback,
-    select_eye_gaze_np,
-)
 from .stream_v7_unified import (
     FEEDBACK_CH,
+    FOVEA_DIM,
+    STREAM_SAL_GRID,
     V7_RET_SIZE,
-    FieldFeedback,
     PipelinedUnifiedRuntime,
     argmax_gaze_to_boxes_np,
     build_stream_v7_net,
+    crop_fovea_pil,
+    get_stream_tier,
+    letterbox_rgb_pil,
     make_empty_field_feedback,
     make_feedback_from_out,
+    paste_stream_fovea_np,
+    unletterbox_saliency_np,
 )
-from .v2_model import letterbox_rgb_pil, unletterbox_saliency_np
 
 ImageInput = str | Path | Image.Image | np.ndarray
 
@@ -75,14 +54,6 @@ def _resolve_device(device: str) -> Any:
     return torch.device(device)
 
 
-def _detect_architecture(state_dict: dict[str, Any]) -> str:
-    if any(k.startswith("field.") for k in state_dict):
-        return "v7"
-    if any(k.startswith("reflex_head.") for k in state_dict):
-        return "v6"
-    return "v4"
-
-
 def _upsample_prob_to_wh(prob_32: np.ndarray, orig_wh: tuple[int, int]) -> np.ndarray:
     w, h = orig_wh
     m = np.maximum(np.asarray(prob_32, dtype=np.float32), 0.0)
@@ -94,14 +65,13 @@ def _upsample_prob_to_wh(prob_32: np.ndarray, orig_wh: tuple[int, int]) -> np.nd
 
 @dataclass
 class JiangtunConfig:
-    """Configuration for loading or initializing a `JiangtunModel`."""
+    """Configuration for a `JiangtunModel` (`v7` Unified Spatiotemporal Field)."""
 
-    architecture: str = "v7"  # "v7" | "v6" | "v4"
     tier: str = "b2_balanced"  # "tiny" | "b1_narrow" | "b2_balanced" | "b3_wide"
     device: str = "auto"  # "auto" | "cpu" | "cuda"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {"architecture": "v7", **asdict(self)}
 
 
 @dataclass
@@ -111,8 +81,8 @@ class FrameObservation:
     frame_id: int
     saliency: np.ndarray  # [H, W] normalized probability map in original aspect ratio
     saliency_grid: np.ndarray  # [32, 32] normalized grid probability map
-    flow: np.ndarray | None  # [2, 32, 32] direction trend field (v7 only)
-    confidence_map: np.ndarray  # [32, 32] confidence/precision field in [0, 1]
+    flow: np.ndarray  # [2, 32, 32] unified direction trend field (vx, vy)
+    confidence_map: np.ndarray  # [32, 32] learned confidence/bandwidth field in [0, 1]
     clarity: float
     gaze_xy: tuple[float, float]
     crop_box: tuple[float, float, float, float]
@@ -134,17 +104,15 @@ class FrameObservation:
         return out
 
     def to_dict(self, top_k: int = 5) -> dict[str, Any]:
-        d: dict[str, Any] = {
+        mv = self.flow.mean(axis=(1, 2))
+        return {
             "frame_id": self.frame_id,
             "clarity": round(float(self.clarity), 4),
             "gaze_xy": [round(float(self.gaze_xy[0]), 4), round(float(self.gaze_xy[1]), 4)],
             "crop_box": [round(float(v), 4) for v in self.crop_box],
+            "mean_flow": [round(float(mv[0]), 4), round(float(mv[1]), 4)],
             "top_hotspots": self.top_hotspots(top_k),
         }
-        if self.flow is not None:
-            mv = self.flow.mean(axis=(1, 2))
-            d["mean_flow"] = [round(float(mv[0]), 4), round(float(mv[1]), 4)]
-        return d
 
 
 @dataclass
@@ -160,7 +128,7 @@ class ImageObservation:
         return self.final.saliency
 
     @property
-    def flow(self) -> np.ndarray | None:
+    def flow(self) -> np.ndarray:
         return self.final.flow
 
     @property
@@ -181,29 +149,16 @@ class ImageObservation:
 
 
 class JiangtunStreamSession:
-    """Stateful streaming session over consecutive images/video frames."""
+    """Stateful streaming session over consecutive images or video frames."""
 
     def __init__(self, wrapper: JiangtunModel) -> None:
         self._w = wrapper
         self.reset()
 
     def reset(self) -> None:
-        arch = self._w.config.architecture
-        dev = self._w.device
-        m = self._w._net
         self._frame_id = 0
-        self._prev_centers: list[tuple[float, float]] = []
-        if arch == "v7":
-            self._h = m.init_brain_state(1, dev)
-            self._fb = make_empty_field_feedback(STREAM_SAL_GRID)
-        elif arch == "v6":
-            self._eye_s = m.init_eye_state(1, dev)
-            self._brain_s = m.init_brain_state(1, dev)
-            self._fb6 = make_empty_feedback(STREAM_SAL_GRID)
-        else:
-            self._state4 = m.init_state(1, dev)
-            self._surp4 = np.zeros((STREAM_SAL_GRID, STREAM_SAL_GRID), dtype=np.float32)
-            self._prev_lum4: Any = None
+        self._h = self._w._net.init_brain_state(1, self._w.device)
+        self._fb = make_empty_field_feedback(STREAM_SAL_GRID)
 
     def step(self, frame: ImageInput) -> FrameObservation:
         import torch
@@ -211,101 +166,34 @@ class JiangtunStreamSession:
         pil = _to_pil_rgb(frame)
         m = self._w._net
         dev = self._w.device
-        arch = self._w.config.architecture
         fid = self._frame_id
         self._frame_id += 1
 
         with torch.inference_mode():
-            if arch == "v7":
-                lb, _ = letterbox_rgb_pil(pil, size=V7_RET_SIZE)
-                rgb_t = torch.from_numpy((np.asarray(lb, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]).to(dev)
-                fb_t = torch.from_numpy(self._fb.feedback_map[None, ...].copy()).to(dev)
-                r_t, eye_g = m.eye_scan(rgb_t, fb_t)
-                cx_cy, crop_orig, crop_lb = argmax_gaze_to_boxes_np(
-                    eye_g[0, 0].cpu().numpy(), pil.size, ret_size=V7_RET_SIZE, crop_frac=m.cfg.crop_frac
-                )
-                patch = crop_fovea_pil(pil, crop_orig, out_size=m.cfg.patch_size)
-                f_fov = m.encode_fovea(
-                    torch.from_numpy((np.asarray(patch, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]).to(dev)
-                )
-                c_np, m_np = paste_stream_fovea_np(f_fov.cpu().numpy(), [crop_lb], grid=STREAM_SAL_GRID)
-                out, self._h = m.brain_step(r_t, torch.from_numpy(c_np).to(dev), torch.from_numpy(m_np).to(dev), self._h)
-                self._fb = make_feedback_from_out(fid, out)
-                sal_32 = unletterbox_saliency_np(out["sal_probs"][0, 0].cpu().numpy(), pil.size, size=V7_RET_SIZE)
-                conf_32 = out["conf_map"][0, 0].cpu().numpy().copy()
-                flow_32 = out["flow_vec"][0].cpu().numpy().copy()
-                clar = float(out["clarity"].item())
-            elif arch == "v6":
-                lb, _ = letterbox_rgb_pil(pil, size=V6_RET_SIZE)
-                rgb_t = torch.from_numpy((np.asarray(lb, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]).to(dev)
-                r_t, ref_l, ref_p, eye_m, self._eye_s = m.eye_scan_periphery(rgb_t, self._eye_s)
-                cx_cy, crop_orig, crop_lb = select_eye_gaze_np(
-                    ref_p[0, 0].cpu().numpy(),
-                    eye_m[0, 0].cpu().numpy(),
-                    self._fb6,
-                    pil.size,
-                    ret_size=V6_RET_SIZE,
-                    crop_frac=m.cfg.crop_frac,
-                    prev_centers_orig=self._prev_centers,
-                )
-                self._prev_centers.append(cx_cy)
-                patch = crop_fovea_pil(pil, crop_orig, out_size=m.cfg.patch_size)
-                f_fov = m.encode_fovea(
-                    torch.from_numpy((np.asarray(patch, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]).to(dev)
-                )
-                c_np, m_np = paste_stream_fovea_np(f_fov.cpu().numpy(), [crop_lb], grid=STREAM_SAL_GRID)
-                out, self._brain_s = m.brain_think(
-                    r_t, ref_l, torch.from_numpy(c_np).to(dev), torch.from_numpy(m_np).to(dev), self._brain_s
-                )
-                sal_arr = out["sal_probs"][0, 0].cpu().numpy().copy()
-                prec_arr = out["precision_out"][0, 0].cpu().numpy().copy()
-                vis_arr = out["visited_out"][0, 0].cpu().numpy().copy()
-                del_arr = out["surprise"][0, 0].cpu().numpy().copy()
-                for a in (sal_arr, prec_arr, vis_arr, del_arr):
-                    a.setflags(write=False)
-                self._fb6 = BrainFeedback(frame_id=fid, sal_32=sal_arr, precision_32=prec_arr, visited_32=vis_arr, delta_32=del_arr)
-                sal_32 = unletterbox_saliency_np(sal_arr, pil.size, size=V6_RET_SIZE)
-                conf_32 = prec_arr.copy()
-                flow_32 = None
-                clar = float(out["clarity"].item())
-            else:
-                ps = m.cfg.periph_size
-                lb, _ = letterbox_rgb_pil(pil, size=ps)
-                u8 = np.asarray(lb, dtype=np.uint8)
-                rgb_t = torch.from_numpy((u8.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]).to(dev)
-                lum_t = torch.from_numpy(make_luma_256_np(u8)).unsqueeze(0).to(dev)
-                prev_lum = lum_t if self._prev_lum4 is None else self._prev_lum4
-                r_t = m.encode_retina(rgb_t, prev_lum)
-                self._prev_lum4 = lum_t
-                cx_cy, crop_orig, crop_lb = select_next_stream_saccade_np(
-                    self._state4["sal"][0, 0].cpu().numpy(),
-                    self._state4["precision"][0, 0].cpu().numpy(),
-                    self._surp4,
-                    self._state4["visited"][0, 0].cpu().numpy(),
-                    pil.size,
-                    periph_size=ps,
-                    crop_frac=m.cfg.crop_frac,
-                    prev_centers_orig=self._prev_centers,
-                )
-                self._prev_centers.append(cx_cy)
-                patch = crop_fovea_pil(pil, crop_orig, out_size=m.cfg.patch_size)
-                f_fov = m.encode_fovea(
-                    torch.from_numpy((np.asarray(patch, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]).to(dev)
-                )
-                c_np, m_np = paste_stream_fovea_np(f_fov.cpu().numpy(), [crop_lb], grid=STREAM_SAL_GRID)
-                out, self._state4 = m.step_tick(r_t, torch.from_numpy(c_np).to(dev), torch.from_numpy(m_np).to(dev), self._state4)
-                self._surp4 = out["surprise"][0, 0].cpu().numpy()
-                sal_32 = unletterbox_saliency_np(out["sal_probs"][0, 0].cpu().numpy(), pil.size, size=ps)
-                conf_32 = out["precision_out"][0, 0].cpu().numpy().copy()
-                flow_32 = None
-                clar = float(out["clarity"].item())
+            lb, _ = letterbox_rgb_pil(pil, size=V7_RET_SIZE)
+            rgb_t = torch.from_numpy((np.asarray(lb, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]).to(dev)
+            fb_t = torch.from_numpy(self._fb.feedback_map[None, ...].copy()).to(dev)
+            r_t, eye_g = m.eye_scan(rgb_t, fb_t)
+            cx_cy, crop_orig, crop_lb = argmax_gaze_to_boxes_np(
+                eye_g[0, 0].cpu().numpy(), pil.size, ret_size=V7_RET_SIZE, crop_frac=m.cfg.crop_frac
+            )
+            patch = crop_fovea_pil(pil, crop_orig, out_size=m.cfg.patch_size)
+            f_fov = m.encode_fovea(
+                torch.from_numpy((np.asarray(patch, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]).to(dev)
+            )
+            c_np, m_np = paste_stream_fovea_np(f_fov.cpu().numpy(), [crop_lb], grid=STREAM_SAL_GRID)
+            out, self._h = m.brain_step(r_t, torch.from_numpy(c_np).to(dev), torch.from_numpy(m_np).to(dev), self._h)
+            self._fb = make_feedback_from_out(fid, out)
+            sal_32 = unletterbox_saliency_np(out["sal_probs"][0, 0].cpu().numpy(), pil.size, size=V7_RET_SIZE)
+            conf_32 = out["conf_map"][0, 0].cpu().numpy().copy()
+            flow_32 = out["flow_vec"][0].cpu().numpy().copy()
+            clar = float(out["clarity"].item())
 
-        sal_hw = _upsample_prob_to_wh(sal_32, pil.size)
         return FrameObservation(
             frame_id=fid,
-            saliency=sal_hw,
+            saliency=_upsample_prob_to_wh(sal_32, pil.size),
             saliency_grid=sal_32.astype(np.float32),
-            flow=flow_32,
+            flow=flow_32.astype(np.float32),
             confidence_map=conf_32.astype(np.float32),
             clarity=clar,
             gaze_xy=cx_cy,
@@ -313,24 +201,14 @@ class JiangtunStreamSession:
         )
 
 
-def _build_net(architecture: str, tier: str) -> Any:
-    if architecture == "v7":
-        return build_stream_v7_net(tier, pretrained=False)
-    if architecture == "v6":
-        return build_stream_v6_net(tier, pretrained=False)
-    if architecture == "v4":
-        return build_stream_v4_net(tier, pretrained=False)
-    raise ValueError(f"Unsupported architecture {architecture!r}; expected 'v7', 'v6', or 'v4'")
-
-
 class JiangtunModel:
-    """High-level standard model wrapper for Jiangtun."""
+    """Standard model wrapper for Jiangtun v7 (Unified Spatiotemporal Field)."""
 
     def __init__(self, config: JiangtunConfig | None = None, *, _net: Any = None) -> None:
         self.config = config or JiangtunConfig()
         self.device = _resolve_device(self.config.device)
         if _net is None:
-            self._net = _build_net(self.config.architecture, self.config.tier).to(self.device).eval()
+            self._net = build_stream_v7_net(self.config.tier, pretrained=False).to(self.device).eval()
         else:
             self._net = _net.to(self.device).eval()
 
@@ -339,7 +217,6 @@ class JiangtunModel:
         cls,
         path_or_dir: str | Path,
         *,
-        architecture: str = "auto",
         tier: str = "auto",
         device: str = "auto",
     ) -> JiangtunModel:
@@ -364,11 +241,10 @@ class JiangtunModel:
 
         raw = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
         sd = raw.get("model", raw.get("state_dict", raw)) if isinstance(raw, dict) else raw
-        arch = architecture if architecture != "auto" else cfg_meta.get("architecture") or _detect_architecture(sd)
         t_name = tier if tier != "auto" else cfg_meta.get("tier") or (raw.get("tier") if isinstance(raw, dict) else None) or "b2_balanced"
-        net = _build_net(arch, t_name)
+        net = build_stream_v7_net(t_name, pretrained=False)
         net.load_state_dict(sd, strict=True)
-        return cls(JiangtunConfig(architecture=arch, tier=t_name, device=device), _net=net)
+        return cls(JiangtunConfig(tier=t_name, device=device), _net=net)
 
     def save_pretrained(self, save_dir: str | Path) -> Path:
         import torch
@@ -376,7 +252,7 @@ class JiangtunModel:
         out = Path(save_dir)
         out.mkdir(parents=True, exist_ok=True)
         (out / "config.json").write_text(json.dumps(self.config.to_dict(), indent=2), encoding="utf-8")
-        torch.save({"model": self._net.state_dict(), "tier": self.config.tier, "architecture": self.config.architecture}, out / "model.pt")
+        torch.save({"model": self._net.state_dict(), "tier": self.config.tier, "architecture": "v7"}, out / "model.pt")
         return out
 
     def start_stream(self) -> JiangtunStreamSession:
@@ -394,7 +270,7 @@ class JiangtunModel:
         pils = [_to_pil_rgb(f) for f in frames]
         if not pils:
             return []
-        if pipelined and self.config.architecture == "v7":
+        if pipelined:
             rt = PipelinedUnifiedRuntime(self._net, device=self.device)
             raw_res, _ = rt.run_stream(pils)
             out: list[FrameObservation] = []
@@ -404,8 +280,8 @@ class JiangtunModel:
                     FrameObservation(
                         frame_id=r["frame_id"],
                         saliency=_upsample_prob_to_wh(sal_32, pil.size),
-                        saliency_grid=sal_32,
-                        flow=r["flow_32"],
+                        saliency_grid=sal_32.astype(np.float32),
+                        flow=r["flow_32"].astype(np.float32),
                         confidence_map=np.full((STREAM_SAL_GRID, STREAM_SAL_GRID), r["clarity"], dtype=np.float32),
                         clarity=r["clarity"],
                         gaze_xy=r["gaze_xy"],
@@ -413,22 +289,6 @@ class JiangtunModel:
                     )
                 )
             return out
-        if pipelined and self.config.architecture == "v6":
-            rt6 = PipelinedJiangtunRuntime(self._net, device=self.device)
-            raw6, _ = rt6.run_stream(pils)
-            return [
-                FrameObservation(
-                    frame_id=r["frame_id"],
-                    saliency=_upsample_prob_to_wh(unletterbox_saliency_np(r["sal_32"], pil.size, size=V6_RET_SIZE), pil.size),
-                    saliency_grid=unletterbox_saliency_np(r["sal_32"], pil.size, size=V6_RET_SIZE),
-                    flow=None,
-                    confidence_map=np.full((STREAM_SAL_GRID, STREAM_SAL_GRID), r["clarity"], dtype=np.float32),
-                    clarity=r["clarity"],
-                    gaze_xy=r["gaze_xy"],
-                    crop_box=(0.0, 0.0, 1.0, 1.0),
-                )
-                for r, pil in zip(raw6, pils)
-            ]
         sess = self.start_stream()
         return [sess.step(p) for p in pils]
 
@@ -437,11 +297,6 @@ class JiangtunModel:
 
         out_p = Path(out_dir)
         out_p.mkdir(parents=True, exist_ok=True)
-        if self.config.architecture == "v4":
-            return export_stream_v4_onnx(self._net, out_p, self.config.tier, quantize_int8=quantize_int8)
-        if self.config.architecture != "v7":
-            raise NotImplementedError(f"ONNX export currently supported for 'v7' and 'v4', got {self.config.architecture!r}")
-
         cfg = get_stream_tier(self.config.tier)
         m_cpu = self._net.cpu().eval()
         g = STREAM_SAL_GRID
