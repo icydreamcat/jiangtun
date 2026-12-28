@@ -1,165 +1,138 @@
-# jiangtun
+# 江豚（Jiangtun）
 
-**江豚（Jiangtun）** 是一个超轻量仿生视觉感知模型包（`~3.6M` 参数、FP32 权重 `~14 MB` / INT8 `~3.8 MB`、CPU 单帧 `~26 ms`），采用统一时空场架构（单一持久隐场 `h_t` + 独立眼/脑流水线），同时支持静态图片多步凝视与连续视频流实时感知。
+江豚用于研究静态图像与连续帧中的视觉显著性。给定一幅图像或一组已解码的帧，Python 模型在每一步选择一个局部区域，将局部特征与全局特征合并，并更新显著性分布。研究者可以据此分析重复观察、局部修改或场景切换前后的预测变化。
 
-> **本体与后处理边界**：江豚神经网络本体只负责「吃进像素帧 `RGB_t` → 演化隐场 `h_t` → 输出 `32×32` 原生场张量（注意力分布、方向趋势、置信度、下一注视点）」。原图尺寸插值放大、`render_heatmap()` 彩色热力图叠加，以及 UDE 引擎里的图层百分比/告警转译，均为**确定性的外部机械后处理壳**，不属于神经网络本体。
+本仓库维护两套接口，版本号分别对应软件包、模型架构与观察协议。
 
-更多架构原理与学术参考文献见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+| 实现 | 版本 | 输入与输出 |
+| --- | --- | --- |
+| [Python 模型](python/jiangtun/api.py) | 软件包 0.2.0，架构 v7 | 输入图像，输出显著性分布、采样位置、方向场和置信度图 |
+| [Rust 库](src/lib.rs) | crate 0.1.0，协议 v1 | 输入 RGBA 帧、画布及图层信息，输出区域权重、预测浏览顺序和跨版本差量 |
 
----
+[模型架构与实验结果](docs/ARCHITECTURE.md)说明训练目标、历史对照与证据局限。[观察协议](docs/protocol-v1.md)定义 Rust 端的字段、状态转换与缓存行为。
 
-## 安装
+## 安装与首次运行
 
-```powershell
-# 最小安装（纯 NumPy / Pillow）
-pip install -e .
+在仓库根目录使用 Python 3.11 或更高版本。基础安装仅包含 NumPy 和 Pillow。运行模型需安装 `inference` 依赖，训练、ONNX 导出与完整测试可使用 `train` 依赖。
 
-# 标准推理（PyTorch + timm）
-pip install -e ".[inference]"
-
-# 完整安装（含 ONNX 导出与 ONNX Runtime）
-pip install -e ".[train]"
+```sh
+python -m pip install -e ".[inference]"
+jiangtun info
 ```
 
----
+仓库不包含训练权重。下面的示例使用合成图像和随机初始化的 `tiny` 模型，检查输出形状与归一化。其数值仅用于验证接口。
+
+```python
+import numpy as np
+from PIL import Image, ImageDraw
+from jiangtun import JiangtunConfig, JiangtunModel
+
+image = Image.new("RGB", (320, 240), "black")
+ImageDraw.Draw(image).rectangle((80, 60, 150, 140), fill="white")
+model = JiangtunModel(JiangtunConfig(tier="tiny", device="cpu"))
+obs = model.predict(image, ticks=3)
+assert obs.saliency.shape == (240, 320)
+assert np.isclose(obs.saliency.sum(), 1.0)
+assert len(obs.trajectory) == len(obs.gaze_path) == 3
+```
+
+## 使用训练权重
+
+准备来源可信的 v7 检查点 `model.pt` 和输入图像 `poster.png`。以下 Python 和命令行示例均对同一幅图像迭代六次。`ticks` 是更新次数，最小值为 1，与物理时间没有固定换算关系。
+
+```python
+import json
+from jiangtun import JiangtunModel
+
+model = JiangtunModel.from_pretrained("model.pt", device="cpu")
+obs = model.predict("poster.png", ticks=6)
+print(json.dumps(obs.to_dict(top_k=5), ensure_ascii=False, indent=2))
+obs.render_heatmap("poster.png", alpha=0.55).save("heatmap.png")
+```
+
+```sh
+jiangtun predict poster.png --checkpoint model.pt --device cpu --ticks 6 --json-out obs.json
+```
+
+省略 `--checkpoint` 或直接调用 `JiangtunModel()` 会随机初始化模型。`device="auto"` 优先使用 CUDA，无法使用时选择 CPU。
+
+`from_pretrained` 接受单个 `.pt` 文件，也可读取 `save_pretrained` 生成的目录。目录内优先读取 `model.pt`，若缺失则按文件名排序读取首个 `.pt` 文件。可选规格为 `tiny`、`b1_narrow`、`b2_balanced` 和 `b3_wide`。模型规格依次取自显式 `tier` 参数、`config.json`、检查点元数据，最后回退到 `b2_balanced`。加载时严格匹配参数名称和形状。
 
 ## 输入与输出
 
-### 支持的输入类型
+输入可以是路径、Pillow 图像或 NumPy 数组。路径和 Pillow 图像会转换为 RGB。数组可使用 `H × W` 灰度或 `H × W × 3` RGB 格式，建议使用 `uint8` 或取值在 [0, 1] 内的浮点数。`H` 和 `W` 分别表示原图高度和宽度。
 
-`predict()`、`stream.step()` 与 `predict_video()` 统一接受以下任意输入：
+`predict` 每次新建会话，返回 `ImageObservation`。其中 `trajectory` 保存各步的 `FrameObservation`，`final` 指向最后一步，`gaze_path` 按时间顺序记录采样点。`obs.saliency` 等便捷属性读取最后一步的结果。
 
-- 图片路径：`str` 或 `pathlib.Path`
-- PIL 图像：`PIL.Image.Image`（自动转为 RGB）
-- NumPy 数组：`np.ndarray`（灰度 `HW` 或彩色 `HWC`；`uint8 [0, 255]` 或 `float32 [0, 1]`）
+| `FrameObservation` 字段 | 形状或取值 | 顺序推理中的含义 |
+| --- | --- | --- |
+| `frame_id` | 从 0 开始的整数 | 会话内的更新序号 |
+| `saliency_grid` | 32 × 32 | 去除输入填充后，在原图范围内重新归一化的显著性分布 |
+| `saliency` | H × W | 经双线性插值和归一化后的显著性分布，所有像素之和为 1 |
+| `gaze_xy` | (x, y) | 当前步在原图中选择的采样点，坐标归一化到 [0, 1] |
+| `crop_box` | (x₀, y₀, x₁, y₁) | 原图中的归一化裁剪框。靠近边界时裁剪框会平移，其中心可能偏离采样点 |
+| `flow` | 2 × 32 × 32 | 水平和垂直方向的预测值，各分量在 [−1, 1] 内，未经像素位移或速度标定 |
+| `confidence_map` | 32 × 32 | 置信度分支经 sigmoid 映射得到的数值 |
+| `clarity` | [0, 1] 内的标量 | `confidence_map` 的空间均值，不能直接解释为光学清晰度或预测正确率 |
 
-任意长宽比都会自动做等比 letterbox 缩放，无需手动裁切。
+`flow` 和 `confidence_map` 保留填充后的模型坐标。对非正方形图像进行逐点比较前，需要将它们与 `saliency_grid` 对齐。模型采样点和显著性权重均为预测量，不能代替实测眼动数据。
 
-### 输出对象与字段说明
+`obs.final.top_hotspots(k)` 按权重选取网格单元，返回中心坐标与权重，相邻单元可能属于同一物体。`obs.to_dict()` 返回 `ticks`、`final`、`gaze_path` 和 `clarity_curve`，其中 `final` 包括平均方向与高权重单元，省略完整数组。热力图按单幅图像的最大值调整色阶，跨图比较应使用原始数值。
 
-- **静态图** `model.predict(image, ticks=6)` 返回 `ImageObservation`：
-  - `final`: 最后一步的 `FrameObservation`
-  - `trajectory`: 全部 `ticks` 步的 `list[FrameObservation]`
-  - `gaze_path`: 每一步的注视中心轨迹 `list[tuple[float, float]]`
-  - 快捷属性：`saliency`、`flow`、`confidence_map`、`clarity`、`render_heatmap(image)`、`to_dict(top_k=5)`
-- **视频 / 流式** `session.step(frame)` 与 `model.predict_video(frames)` 返回逐帧 `FrameObservation`：
+## 连续帧与会话状态
 
-| 字段 / 方法 | 类型与形状 | 数值范围 | 含义 |
-| :--- | :--- | :--- | :--- |
-| `frame_id` | `int` | `0, 1, 2, ...` | 当前帧 / 时间步序号 |
-| `saliency` | `np.ndarray [H, W]` | 非负，总和 `= 1.0` | 还原至原图尺寸的归一化显著性概率图（后处理插值） |
-| `saliency_grid` | `np.ndarray [32, 32]` | 非负，总和 `= 1.0` | 模型原生输出的 `32×32` 注意力分布网格 |
-| `flow` | `np.ndarray [2, 32, 32]` | `[-1.0, 1.0]` | 统一方向趋势场 `(vx, vy)`（静态为视觉动线势能，动态为运动趋势） |
-| `confidence_map` | `np.ndarray [32, 32]` | `[0.0, 1.0]` | 表征置信 / 带宽分布图 |
-| `clarity` | `float` | `[0.0, 1.0]` | 全局平均清晰度（`confidence_map.mean()`） |
-| `gaze_xy` | `tuple[float, float]` | `[0.0, 1.0]` | 本步黄斑中心归一化坐标 `(x, y)` |
-| `crop_box` | `tuple[float, float, float, float]` | `[0.0, 1.0]` | 本步黄斑高精裁剪框 `(x0, y0, x1, y1)` |
-| `top_hotspots(k=5)` | `list[dict]` | — | 返回权重最高的前 `k` 个热点坐标与占比 |
-| `render_heatmap(image, alpha=0.55)` | `PIL.Image.Image` | RGB | 可选机械后处理：将热力图叠回原图用于可视化 |
-| `to_dict(top_k=5)` | `dict` | JSON 可序列化 | 紧凑摘要字典 |
+长序列宜逐帧调用 `step`。下例沿用已加载的 `model`，输入为按时间排序的帧。
 
-### `to_dict()` JSON 返回样例
-
-```json
-{
-  "ticks": 6,
-  "final": {
-    "frame_id": 5,
-    "clarity": 0.1173,
-    "gaze_xy": [0.4844, 0.4219],
-    "crop_box": [0.3544, 0.2486, 0.6144, 0.5952],
-    "mean_flow": [0.0214, -0.0138],
-    "top_hotspots": [
-      { "x": 0.4844, "y": 0.4219, "weight": 0.004215 },
-      { "x": 0.2344, "y": 0.2344, "weight": 0.003108 }
-    ]
-  },
-  "gaze_path": [[0.5, 0.45], [0.23, 0.23], [0.48, 0.42]],
-  "clarity_curve": [0.0412, 0.0584, 0.0731, 0.0894, 0.1042, 0.1173]
-}
+```python
+session = model.start_stream()
+for frame in ["frame_001.png", "frame_002.png"]:
+    result = session.step(frame)
+    print(result.frame_id, result.gaze_xy, result.clarity)
+session.reset()
 ```
 
----
+`reset()` 清空递归状态和反馈，帧序号从 0 重新开始。固定模型规格下，会话保存的状态大小与序列长度无关。调用方保留的历史结果会额外占用内存。
 
-## 资源占用与生命周期（会不会持续占用？）
+`predict_video(frames, pipelined=False)` 接受已解码帧的可迭代对象，先转换全部输入，再返回结果列表。两种模式的内存占用均随帧数增长。启用 `pipelined=True` 后，两个线程可能读取不同时间步的反馈，且当前实现用 `clarity` 填充整幅 `confidence_map`，将 `crop_box` 固定为 `(0, 0, 1, 1)`。分析局部置信度或裁剪轨迹时请使用顺序模式。
 
-- **不会后台偷跑**：`predict()` 与 `stream.step()` 均为**同步按需执行**，不创建任何常驻后台守护线程，调用返回即停止占用 CPU/GPU。
-- **流水线线程随用随退**：`predict_video(frames, pipelined=True)` 仅在本次调用期间临时启动 2 条线程（Eye / Brain，零共享可变内存），处理完所有帧后立即 `join()` 退出并释放线程。
-- **内存 / 显存恒定 `O(1)`**：
-  - 模型权重常驻约 `~14 MB` FP32（INT8 ONNX 约 `~3.8 MB`）；
-  - 每个 `JiangtunStreamSession` 仅维护唯一隐场状态 `h_t`（`[1, 64, 32, 32]`，约 `256 KB`）和一份只读反馈快照（约 `20 KB`）；
-  - 推理期不保留梯度与计算图，**连续处理任意长度视频的内存占用恒定不增长**；调用 `session.reset()` 清空记忆，释放对象即可完全回收。
-- **算力消耗**：仅在调用方主动循环喂帧时消耗算力（CPU 单帧约 `26 ms`，例如 `10 fps` 约占单核 `26%`；GPU 上为毫秒级）。
+## 保存与 ONNX 导出
 
----
+```sh
+python -m pip install -e ".[train]"
+```
 
-## 标准调用示例
-
-### 1. 静态图片预测与热力图可视化
+导出操作会把网络移到 CPU。以下示例使用独立实例，避免改变现有推理会话的设备。
 
 ```python
 from jiangtun import JiangtunModel
 
-# 支持标准模型目录（config.json + model.pt）或裸 .pt 权重
-model = JiangtunModel.from_pretrained("path/to/best_v7_unified.pt", device="auto")
-
-obs = model.predict("poster.png", ticks=6)
-sal_hw = obs.saliency          # [H, W] 归一化显著性概率图
-flow = obs.flow                # [2, 32, 32] 统一方向趋势场 (vx, vy)
-clarity = obs.clarity          # float 全局清晰度
-print(obs.to_dict(top_k=5))
-
-# 可选：生成彩色热力图叠加预览
-obs.render_heatmap("poster.png", alpha=0.55).save("poster_heatmap.png")
+export_model = JiangtunModel.from_pretrained("model.pt", device="cpu")
+export_model.save_pretrained("exports/jiangtun")
+paths = export_model.export_onnx("exports/onnx", quantize_int8=False)
+print(paths)
 ```
 
-### 2. 连续流式 / 视频预测
+导出结果包含 `eye`、`fovea`、`field` 三个计算图（opset 17）。宿主程序负责裁剪、特征回填、状态传递及输出映射。启用 `quantize_int8=True` 时，量化失败可能不会抛出异常，应检查返回字典中各个 `*_int8` 键及对应文件。Rust 后端使用不同的模型接口，无法直接加载这组三图。
 
-```python
-session = model.start_stream()
-for frame in video_frames:
-    res = session.step(frame)
-    print(res.frame_id, res.gaze_xy, res.clarity, res.top_hotspots(3))
-session.reset()  # 切换独立视频时清空记忆
+## Rust 集成与验证
 
-# 或一次性使用双线程眼脑流水线
-results = model.predict_video(video_frames, pipelined=True)
-```
-
-### 3. 保存标准模型目录与导出 ONNX
-
-```python
-model.save_pretrained("exports/jiangtun")              # 写入 config.json + model.pt
-onnx_paths = model.export_onnx("exports/onnx", quantize_int8=True)
-```
-
-### 4. 命令行 CLI
-
-```powershell
-jiangtun info
-jiangtun predict poster.png --checkpoint path/to/best_v7_unified.pt --ticks 6 --json-out obs.json
-```
-
----
-
-## Rust Crate 使用
+Rust 库要求 Rust 1.99 或更高版本。若调用方与本仓库位于同一父目录，可在调用方的 `Cargo.toml` 中声明路径依赖。需要动态加载 ONNX Runtime 时再启用 `onnx` 特性。
 
 ```toml
 [dependencies]
-jiangtun = { path = "../../deps/jiangtun" }
-# 开启 ONNX Runtime 后端:
-# jiangtun = { path = "../../deps/jiangtun", features = ["onnx"] }
+jiangtun = { path = "../jiangtun" }
 ```
 
----
+在仓库根目录安装 `train` 依赖后运行以下检查。
 
-## 验证
-
-```powershell
+```sh
 python -m unittest discover -s tests -v
+cargo test
 cargo test --features onnx
 ```
 
-## License
+训练脚本和可选权重测试通过 `JIANGTUN_RUNS_DIR` 定位外部数据，默认使用相对于仓库根目录的 `../output/research/jiangtun-runs`。缺少对应检查点时，Python 测试会跳过相关用例。Rust 的实时 ONNX 测试另需配置运行库与兼容模型，详见[观察协议](docs/protocol-v1.md)。
 
-Dual-licensed under `MIT OR Apache-2.0`. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+## 许可
+
+代码采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 许可。

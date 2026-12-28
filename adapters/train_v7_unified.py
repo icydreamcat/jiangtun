@@ -1,17 +1,8 @@
-"""Trainer for Jiangtun-Stream v7: Unified Spatiotemporal Field.
+"""Train the v7 recurrent saliency model using teacher predictions and synthetic sequences.
 
-All prior hand-coded physics rules (shift alignment, erosion, cut takeover,
-capacity conservation, epistemic gaze policy) are strictly TRAINING-TIME TEACHER
-GUIDANCE here — NEVER inside `stream_v7_unified.py`.
-
-Strict non-interrupted interleaved schedule (16 cycles x 6 episodes = 96 eps/ep):
-  1. Dynamic: Real Bilibili Video Clip (12 frames uninterrupted)
-  2. Static : Complex Design Progressive Refinement (10 frames uninterrupted)
-  3. Dynamic: True-GT Smooth Camera Pan (12 frames uninterrupted)
-  4. Static : Local 5-12% Edit Stream (10 frames uninterrupted)
-  5. Dynamic: Real Bilibili Video Clip (12 frames uninterrupted)
-  6. Dynamic: Abrupt Scene Cut A->B (10 frames uninterrupted)
-No mid-episode interruptions; evaluation runs strictly at epoch boundaries.
+Each optimization cycle accumulates gradients from a video clip, a static
+image, a synthetic pan, a local edit, a second video clip and a scene cut.
+Validation metrics at epoch boundaries determine checkpoint selection.
 """
 
 from __future__ import annotations
@@ -181,7 +172,7 @@ def _load_pan_clip(rec: dict[str, Any]) -> tuple[list[tuple[Image.Image, np.ndar
 
 
 # ---------------------------------------------------------------------------
-# Training-Time Teacher Functions (NEVER used during inference!)
+# Training targets and sampling policies
 # ---------------------------------------------------------------------------
 
 
@@ -448,7 +439,7 @@ def _ep_abrupt_cut(
             loss = loss + _sal_loss(out["sal_probs"], t_a)
             loss = loss + 0.45 * F.mse_loss(out["conf_map"], conf_gt)
         elif t == 5:
-            # Teach instant clean takeover + natural clarity drop on cut!
+            # Supervise saliency, sampling and confidence on the first frame after the cut.
             loss = loss + 1.55 * _sal_loss(out["sal_probs"], t_b_mix)
             loss = loss + 0.40 * _gaze_kl_loss(eye_g, g_t)
             loss = loss + 0.65 * F.mse_loss(out["conf_map"], conf_gt)
@@ -583,17 +574,17 @@ def main() -> int:
         if ep == 5:
             print("[v7_train] Epoch 5: unfreezing fovea_vision FPN + stages_3", flush=True)
             opt = _make_opt(unfreeze_vis=True)
-        # Guided-exploration schedule: gradually anneal teacher gaze guidance -> pure model gaze!
+        # Decrease the probability of teacher-guided sampling across epochs.
         explore_eps = max(0.0, 0.55 * (1.0 - (ep - 1) / max(1, args.epochs - 2)))
         model.train()
         t_ep = time.perf_counter()
         losses = []
         opt.zero_grad(set_to_none=True)
-        accum = 6  # one complete 6-episode interleaved cycle per optimizer step!
+        accum = 6  # one six-episode cycle per optimizer step
 
         for _ in range(args.cycles_per_epoch):
-            # Strict alternating Dynamic <-> Static order, EVERY episode completes uninterrupted
-            # 1) Dynamic: Real Bilibili Video Clip
+            # Accumulate six sequence losses before updating the model.
+            # 1) Video clip from Bilibili
             l1 = _ep_bili(model, _load_bili_clip(rng.choice(bili_train)), device, explore_eps, rng)
             (l1 / accum).backward(); losses.append(float(l1.item()))
 
@@ -605,7 +596,7 @@ def main() -> int:
             l2 = _ep_static(model, pil, h1, h3, h7, device, explore_eps, rng)
             (l2 / accum).backward(); losses.append(float(l2.item()))
 
-            # 3) Dynamic: True-GT Smooth Camera Pan
+            # 3) Synthetic pan with per-frame teacher predictions
             l3 = _ep_pan(model, _load_pan_clip(rng.choice(pan_train)), device, explore_eps, rng)
             (l3 / accum).backward(); losses.append(float(l3.item()))
 
@@ -614,7 +605,7 @@ def main() -> int:
             l4 = _ep_local_edit(model, pil_e, h7_e, rng, device, explore_eps)
             (l4 / accum).backward(); losses.append(float(l4.item()))
 
-            # 5) Dynamic: Real Bilibili Video Clip
+            # 5) Video clip from Bilibili
             l5 = _ep_bili(model, _load_bili_clip(rng.choice(bili_train)), device, explore_eps, rng)
             (l5 / accum).backward(); losses.append(float(l5.item()))
 

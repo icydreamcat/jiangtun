@@ -348,7 +348,7 @@ enum BackendKind {
 /// ONNX Runtime perception backend (`jiangtun-onnx-v1`).
 ///
 /// Supports both legacy single-file ONNX models (`v1`–`v10_wild`) and the
-/// 3-graph biomimetic foveated streaming engine (`v11_fovea`).
+/// three-graph foveated model (`v11_fovea`).
 pub struct OnnxPerceptionBackend {
     kind: BackendKind,
 }
@@ -400,7 +400,7 @@ fn path_to_ort_chars(path: &Path) -> Result<Vec<c_char>> {
 
 impl OnnxPerceptionBackend {
     /// Load ONNX Runtime from `dll_path` and initialize either a single-file
-    /// session or a 3-graph biomimetic Fovea streaming engine.
+    /// session or a three-graph foveated model.
     pub fn load(dll_path: &Path, model_path: &Path) -> Result<Self> {
         let fovea_triplet = resolve_fovea_triplet(model_path);
         if fovea_triplet.is_none() && !model_path.is_file() {

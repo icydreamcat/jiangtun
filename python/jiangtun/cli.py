@@ -1,4 +1,4 @@
-"""Standard CLI entrypoint for the `jiangtun` v7 model package."""
+"""Command-line interface for Jiangtun v7 image saliency prediction."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ from .api import JiangtunConfig, JiangtunModel
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="jiangtun", description="Jiangtun v7 Unified Spatiotemporal Field CLI")
+    parser = argparse.ArgumentParser(prog="jiangtun", description="Predict image saliency with Jiangtun v7")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("info", help="Show installed package version, tiers, and runtime status")
 
-    p_pred = sub.add_parser("predict", help="Run Jiangtun v7 perception on a single image")
+    p_pred = sub.add_parser("predict", help="Estimate the saliency distribution of one image")
     p_pred.add_argument("image", help="Path to input image")
-    p_pred.add_argument("--checkpoint", default="", help="Path to .pt checkpoint or save_pretrained directory")
+    p_pred.add_argument("--checkpoint", default="", help="Trusted v7 .pt file or save_pretrained directory. Omit to use random weights.")
     p_pred.add_argument("--tier", default="auto", choices=["auto", "tiny", "b1_narrow", "b2_balanced", "b3_wide"])
     p_pred.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p_pred.add_argument("--ticks", type=int, default=6)

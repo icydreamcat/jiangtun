@@ -1,144 +1,151 @@
-# 江豚（Jiangtun）技术报告：定位、架构演进、统一时空场设计与参考来源
+# 江豚 v7 的模型架构与实验结果
 
-> 版本：`jiangtun v0.2.0`（涵盖 `v12 → v4 → v5 → v6 → v7` 完整演进）
-> 仓库：`jiangtun`（Python 标准模型包 + 独立 Rust crate `jiangtun`）
+本报告描述 [Python 0.2.0 的 v7 实现](../python/jiangtun/stream_v7_unified.py)。研究问题是，在每步仅从原图提取一个局部图块的条件下，递归更新能否改善显著性预测，以及模型在场景变化后如何调整空间分布。文中的“采样点”指模型选取的图像位置，“参考图”指用于计算指标的目标分布。
 
----
+## 1. 模型结构
 
-## 1. 项目定位与核心作用
+### 1.1 单步计算
 
-**江豚（Jiangtun）** 是一个面向平面设计、交互式画布与实时视频流的**超轻量仿生视觉感知协处理器**，目标是解决当前视觉 AI 管线里的两个极端痛点：
-
-- **大模型 VLM 方案**：参数量动辄几十 B，靠高分辨率切片硬看，Token 开销大、响应慢，不适合在实时编辑循环里高频驻留；
-- **传统显著性模型（如 DeepGaze IIE）**：`30M+` 参数、依赖 GPU、单帧静态前向，没有时间记忆、带宽概念和眼动闭环，难以接入创作引擎。
-
-江豚将核心视觉感知压入 **`~3.6M` 参数（FP32 `~14 MB` / INT8 `~3.8 MB`）**、CPU 单帧 **`~26 ms`**，并以两种标准形态交付：
-
-1. **UDE 视觉感知协处理器（Rust + ONNX + MCP 协议）**
-   - 经 `perception_observe` 提供 `L0–L3` 分层缓存与无坐标语义切片（`gaze / horizons 1s·3s·7s / color / hierarchy / density / qa` + `!HIJ / !OCC / !CLUT / !CLIP` 告警）；
-   - 单次 MCP 感知载荷仅 **`393–593 B（约 123–185 tokens）`**，L3 前不回传位图。
-   - 在 Haruka 商业海报三组对照实验中已实测验证能够显著压缩视觉上下文开销并捕获真实视觉劫持（`!HIJ:title-lockup>haruka-hero`）。
-2. **独立可安装的标准 Python 模型包（`jiangtun v0.2.0`）**
-   - 提供 `JiangtunModel.from_pretrained()`、`predict(image)`、`start_stream().step(frame)`、`predict_video(frames, pipelined=True)`、`export_onnx()` 及 `jiangtun` CLI，支持开箱即用的静态图渐进凝视与连续视频流感知。
-
----
-
-## 2. 架构演进与 `v7` 统一时空场设计
-
-### 2.1 五代关键演进脉络
-
-| 版本 | 核心范式 | 解决的问题 | 遗留短板 |
-| :--- | :--- | :--- | :--- |
-| **`v12`** (`fovea_model.py`) | 重外周单帧基模（`convnext_atto + FPN`） | 具备强商业主体与排版显著性定位能力 | `3.4M` 外周 CNN 首帧读穿 ~97% 画面，多步循环增益仅 `Δ+0.0022` |
-| **`v4`** (`stream_v4.py`) | 残差先行 · 固定带宽预测编码 | 剥离重外周（仅留 `32 KB` 6ch 视网膜），Blind16 循环精化提升 33×（`Δ+0.0724`） | 先减帧差冲刷再读图；`clarity` 卡死 `~0.017`；局部改图命中慢（`5.42t`） |
-| **`v5`** (`stream_v5.py`) | 先感知、后思考（两阶段） | 消除帧差硬冲刷，局部改图惊奇比 `9.65×`、命中率 `100%`，切镜清晰度真实下跌 `-46%` | 选点仍滞后 1 拍；外周 2 层卷积感受野过小 |
-| **`v6`** (`stream_v6.py`) | 独立双线程眼脑流水线 + 上丘反射 + B 站真实视频 | `128×128` 多尺度视网膜 + 零延迟反射选点，B 站盲测视频飙至 **`0.8119`**，静态达 **`0.7342`** | 模型前向里堆砌了 6 套硬编码规则（对齐器、冲刷门、切镜门、扫视公式等） |
-| **`v7`** (`stream_v7_unified.py`) | **零手写物理规则统一时空场** | 单一持久隐场 `h_t` + 通用神经算子 + 规则退回训练期教师引导；真 GT 运镜四版第一（**`0.6147`**），CPU 再快 **`25.4%`** | 仅训 12 轮，静态上限、`conf_head` 切镜回落与 `flow_head` 趋势方向仍待加轮拉满 |
-
-### 2.2 `v7` 端到端技术架构图
+对于第 `t` 步，输入包括当前 RGB 图像、上一时刻的隐状态 `h_prev` 和五通道反馈图。静态实验在各步重复输入同一幅图像，视频实验则按时间顺序输入不同帧。
 
 ```mermaid
-flowchart LR
-  IN["连续帧 / 静态图像 RGB_t"] --> EYE
-
-  subgraph EYE["独立 EyeSensor 线程 (零共享可变内存)"]
-    RET["MultiScaleSpatialRetina (128x128 4ch [L,RG,BY,Edge] -> d=1,2,4 扩张金字塔 -> r_t 32x32x32)"]
-    GAZE["Learned eye_gaze_head (cat[r_t, feedback_map] -> argmax 注视点)"]
-    FOV["SharedVisionCore (迁移自 v12 convnext_atto+FPN · 单次 160x160/26% 黄斑)"]
-    RET --> GAZE --> FOV
-  end
-
-  PKT["不可变快照 UnifiedPerceptPacket (r_t, f_fov_canvas, fov_mask)"]
-  EYE --> PKT --> BRAIN
-
-  subgraph BRAIN["独立 UnifiedFieldCore 线程 (单一持久隐场 h_t)"]
-    MIX["多尺度空间上下文混合 (h_t-1 扩张卷积 d=1,2,4)"]
-    GRU["通用 ConvGRU 场演化 (纯视觉输入 x_t + h_ctx)"]
-    ATT["全局场自注意力 (8x8=64 token, 4 heads)"]
-    MIX --> GRU --> ATT
-    ATT -->|"单一持久状态 h_t [B,64,32,32]"| MIX
-  end
-
-  ATT --> O1["sal_probs (注意力势能场)"]
-  ATT --> O2["flow_vec (统一方向趋势场 vx,vy)"]
-  ATT --> O3["conf_map / clarity (置信与带宽场)"]
-  ATT --> O4["next_gaze_probs (原生下一注视策略)"]
-
-  FB["不可变只读反馈 FieldFeedback (5x32x32)"]
-  O1 --> FB
-  O2 --> FB
-  O3 --> FB
-  O4 --> FB
-  FB -.->|"异步非阻塞反馈"| GAZE
+flowchart TD
+    I["原图"] --> R["保持宽高比缩放并填充至 128 × 128"]
+    R --> E["全局编码与采样评分"]
+    F["上一时刻的反馈图"] --> E
+    E --> G["在有效区域选择得分最高的采样点"]
+    I --> P["裁剪原图并编码局部特征"]
+    G --> P
+    P --> C["将局部特征和掩码映射到 32 × 32 网格"]
+    E -->|全局特征| U["递归状态更新"]
+    C --> U
+    H["上一时刻的隐状态"] --> U
+    U --> N["当前隐状态"]
+    N --> O["显著性、方向、置信度及下一步采样分布"]
+    O --> B["生成下一时刻的反馈图"]
 ```
 
-### 2.3 三项核心设计原则
+1. **全局编码与位置选择。** 全局分支从亮度、红绿差、蓝黄差及 Sobel 梯度幅值提取特征。采样分支将全局特征与反馈图拼接，计算 32 × 32 个位置的分数。解码器在与图像内容相交的网格范围内取最大值，并将位置映射回原图。
+2. **局部编码。** 正方形裁剪框的边长由原图短边和 `crop_frac` 决定。为避免越界，靠近边界的裁剪框会向图像内部平移。编码器输出 96 通道局部特征，按裁剪位置回填到全局网格，另用单通道掩码标记覆盖范围。
+3. **递归更新。** 对 `h_prev` 施加膨胀率为 1、2、4 的并行卷积，融合后进行残差相加。卷积门控循环单元（ConvGRU）将该上下文与当前输入结合。随后将中间状态池化到 8 × 8，计算四头自注意力，经上采样和带门控的残差连接得到当前隐状态。
+4. **输出与反馈。** 显著性和下一步采样分支分别在空间维应用 softmax。方向分支以 tanh 输出两个分量，置信度分支以 sigmoid 输出一张图。按显著性、水平分量、垂直分量、置信度、下一步采样分布的顺序组成反馈图。下一步的实际采样还取决于新输入的全局特征。
 
-1. **规则全面退回训练期教师引导**（前向推理零硬编码物理规则）：
-   - 原 `LocalShiftAligner`、`erosion_local`、`global_cut`、`static_blend`、`precision_raw` 容量公式、`w_reflex` 仲裁、NumPy 排斥扫视公式**全部从模型前向移除**；
-   - 改为仅在 `adapters/train_v7_unified.py` 中作为教师目标（`static/pan/video flow_gt`、`conf_gt` 容量与切镜重置、`gaze_teacher` 探索引导，随 epoch 从 `eps=0.55` 退火至 `eps=0.00` 纯原生眼动）。
-2. **静态设计动线与动态运动趋势统一场**：
-   - 静态设计稿的视觉阅读势能（`h1 → h7` 渐变方向）与动态视频/运镜的位移趋势（`(vx, vy)`）共享同一个输出头 `flow_vec` 与同一个隐场 `h_t`。
-3. **严格不打断的动态↔静态交替训练**：
-   - 每轮固定 `16` 个完整 6-episode 周期（`B站真实视频 → 静态精化 → 真GT运镜 → 局部改图 → B站真实视频 → 急切镜`），每个 episode 完整跑完再切换，评估仅在 epoch 边界执行。
+输入预处理、离散选点、裁剪与特征回填均包含显式几何运算。训练时构造方向、置信度和采样目标的函数位于[训练脚本](../adapters/train_v7_unified.py)，推理时无需运行教师模型。
 
-### 2.4 UDE 引擎与 MCP 协议桥接
+### 1.2 模型规格与状态开销
 
-- **`ude-service/src/perception.rs`**：`extract_perception_layers` 递归计算可见 `Group` 的紧致联合包围盒，保留水生命语义 ID（如 `haruka-hero`、`title-lockup`、`tactical-reading`），跳过全幅背景组。
-- **`jiangtun/src/onnx.rs`**：对全幅烘焙底图（`is_media && area >= 92%`）自动切换为前景叠加层 + 未覆盖 `3×3` 九宫格热点（`zone:TL..BR`, 占比 `>= 6%`），杜绝单层 `100%` 假阳性 `!HIJ`。
-- **`perception_observe`（MCP）**：维护 L0–L3 状态机，按需返回紧凑切片与告警标记。
+全局输入和输出网格尺寸固定。`tiny` 使用三层卷积局部编码器，其余规格使用 `convnext_atto` 和多尺度特征融合。表中的局部输入和局部特征网格均以正方形边长表示。
 
----
+| 规格 | 全局通道 | 裁剪边长 / 原图短边 | 局部输入（像素） | 局部网格 | 隐状态通道 | 参数量 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tiny` | 24 | 0.22 | 96 | 8 | 32 | 191,927 |
+| `b1_narrow` | 32 | 0.22 | 128 | 8 | 48 | 3,618,887 |
+| `b2_balanced` | 32 | 0.26 | 160 | 10 | 64 | 3,681,639 |
+| `b3_wide` | 32 | 0.30 | 192 | 12 | 96 | 3,837,863 |
 
-## 3. 实测基准与客观局限
+参数量按以下方法统计，使用 PyTorch 2.14.1 和 timm 1.0.32，计入所有模型参数，排除缓冲区和优化器状态。
 
-### 3.1 四模型 × 五套件统一对照（`b2_balanced`，`S2` 为逐帧重算真 GT 运镜）
+```python
+from jiangtun import build_stream_v7_net
 
-| 套件 / 指标 | `v4` 残差先行 | `v5` 先感知后思考 | `v6` 双线程流水线 | `v7` 统一场 (12轮) |
-| :--- | :---: | :---: | :---: | :---: |
-| **S1 静态** `CC@t1 → t10` | `0.6400 → 0.7124` (`+0.0724`) | `0.6544 → 0.6880` (`+0.0336`) | **`0.6824 → 0.7342`** (`+0.0518`) | `0.6331 → 0.6583` (`+0.0252`) |
-| **S1 静态** `clarity@t10` | `0.0173` | `0.0854` | `0.1087` | **`0.1173`** |
-| **S2 真GT运镜** `mean / min / late` | `0.5819 / 0.4881 / 0.6411` | `0.5630 / 0.4948 / 0.6098` | `0.5868 / 0.5434 / 0.6125` | **`0.6147 / 0.5525 / 0.6571`** |
-| **S3 切镜** `freshB → cut@t5 (drop)` | `0.6252 → 0.6631 (+0.0379)` | `0.6451 → 0.6250 (-0.0201)` | **`0.6925 → 0.6816`** (`-0.0109`) | `0.6166 → 0.6067` (**`-0.0099`**) |
-| **S3 切镜** 清晰度 `pre → post` | `0.0184 → 0.0182` | `0.0533 → 0.0290` (`-46%`) | **`0.0624 → 0.0137`** (`-78%`) | `0.0684 → 0.0749` |
-| **S4 局部改图** 命中步数 / 2跳率 / `postCC` | `5.42t / 25% / 0.4460` | `1.92t / 100% / 0.8153` | **`1.50t / 100% / 0.8754`** | `2.00t / 83.3% / 0.7665` |
-| **S5 B站盲测视频** `mean / min / hi_mot` | `0.6780 / 0.6301 / 0.6413` | `0.6321 / 0.5932 / 0.5956` | **`0.8119 / 0.7584 / 0.7828`** | `0.7811 / 0.7483 / 0.7789` |
-| **CPU 单帧延迟（顺序）** | — | — | `34.79 ms/帧` | **`25.96 ms/帧`** (`-25.4%`) |
+for tier in ("tiny", "b1_narrow", "b2_balanced", "b3_wide"):
+    net = build_stream_v7_net(tier, pretrained=False)
+    print(tier, sum(p.numel() for p in net.parameters()))
+```
 
-### 3.2 当前缺点与工程局限
+以批量大小 1、FP32 的 `b2_balanced` 为例，隐状态为 64 × 32 × 32，共 256 KiB，反馈图为 5 × 32 × 32，共 20 KiB。两者的大小与已处理帧数无关。估算总内存时还需计入参数、中间激活、输入与输出缓存及运行时开销。
 
-1. **`v7` 当前权重仍是 12 轮初版原型**：`S1` 静态绝对分（`0.6583`）落后 `v6`（`0.7342`）；`conf_head` 尚未在切镜帧学会清晰度回落（`0.0684 → 0.0749`）；`flow_head` 方向余弦刚翻正（静态 `+0.0236`、运镜 `+0.0136`），仍需加轮和强化方向权重。
-2. **蒸馏天花板与空间粒度**：教师依赖 `DeepGaze IIE + v8_pro` 与粗运动能量，非大规模真实人类眼动仪标注，因此只擅长「注视点与视觉层级」，不理解文字拼写和高级审美语义；`32×32` 网格对 4K 超高密度排版里的极小字号依然偏粗。
-3. **双线程并发尚受 Python GIL 约束**：`v7` 的 Python 双线程（`32.65 ms`）慢于单线程（`25.96 ms`），真正的无 GIL 并行加速需等 ONNX 导出并接入 Rust `jiangtun` crate 运行时；当前 UDE 生产二进制默认挂载的仍是 `v12`。
-4. **尚无任务条件引导**：当前为纯无条件凝视，尚不支持接收文本/任务向量以执行「定向找某区域」的主动巡检。
+### 1.3 顺序执行与 ONNX 接口
 
----
+顺序会话在处理下一帧之前完成当前帧的状态和反馈更新。双线程模式将图像编码与递归更新分开执行，编码线程读取当时可用的反馈快照，因此反馈可能滞后。两种模式的输出差异见 [Python 接口说明](../README.md)。
 
-## 4. 技术参考来源
+[导出函数](../python/jiangtun/api.py)生成三个固定输入形状的 ONNX 图，导出时批量大小为 1。外部程序需要维护隐状态和反馈图，并按模型规格准备局部输入。
 
-### 4.1 神经科学、预测编码与主动推理
-- Rao, R. P., & Ballard, D. H. (1999). *Predictive coding in the visual cortex: a functional interpretation of some extra-classical receptive-field effects.* **Nature Neuroscience**, 2(1), 79–87.
-- Friston, K. (2010). *The free-energy principle: a unified brain theory?* **Nature Reviews Neuroscience**, 11(2), 127–138.
-- Goodale, M. A., & Milner, A. D. (1992). *Separate visual pathways for perception and action.* **Trends in Neurosciences**, 15(1), 20–25.
-- Krauzlis, R. J., Lovejoy, L. P., & Zénon, A. (2013). *Superior colliculus and visual spatial attention.* **Annual Review of Neuroscience**, 36, 165–182.
-- Born, R. T., & Bradley, D. C. (2005). *Structure and function of visual area MT.* **Annual Review of Neuroscience**, 28, 157–189.
+| 图文件 | 输入 | 输出 |
+| --- | --- | --- |
+| `jiangtun-v7-eye.onnx` | `rgb_128`、`feedback_map` | `r_t`、`eye_gaze_logits` |
+| `jiangtun-v7-fovea.onnx` | `fov_rgb` | `f_fov` |
+| `jiangtun-v7-field.onnx` | `r_t`、`f_fov_canvas`、`fov_mask`、`h_prev` | `sal_probs`、`flow_vec`、`conf_map`、`next_gaze_probs`、`h_next` |
 
-### 4.2 视觉显著性与眼动基准
-- Itti, L., Koch, C., & Niebur, E. (1998). *A model of saliency-based visual attention for rapid scene analysis.* **IEEE TPAMI**, 20(11), 1254–1259.
-- Kümmerer, M., Wallis, T. S. A., & Bethge, M. (2021). *DeepGaze IIE: Calibrated prediction in and out-of-domain for state-of-the-art saliency modeling.* **ICCV 2021**.
-- Jiang, M., Huang, S., Duan, J., & Zhao, Q. (2015). *SALICON: Saliency in context.* **CVPR 2015**.
-- Fosco, C., Casser, V., Bedi, A. K., O'Donovan, P., Hertzmann, A., & Bylinskii, Z. (2020). *Predicting visual importance across graphic design types (Imp1k).* **ECCV 2020**.
-- BethgeLab `video_saliency` (SalTempto): 多被试 500 Hz 视频眼动数据集。
+[协议 v1](protocol-v1.md)中的区域归属、浏览顺序和观察级别由 Rust 端处理。上述三个图均不直接生成这些字段。
 
-### 4.3 主动注视与神经网络基座
-- Mnih, V., Heess, N., Graves, A., & Kavukcuoglu, K. (2014). *Recurrent models of visual attention (RAM).* **NeurIPS 2014**.
-- Ballas, N., Yao, L., Pal, C., & Courville, A. (2016). *Delving deeper into convolutional networks for learning video representations (ConvGRU).* **ICLR 2016**.
-- Liu, Z., Mao, H., Wu, C.-Y., Feichtenhofer, C., Darrell, T., & Xie, S. (2022). *A ConvNet for the 2020s (ConvNeXt).* **CVPR 2022**.
-- Lin, T.-Y., Dollár, P., Girshick, R., He, K., Hariharan, B., & Belongie, S. (2017). *Feature pyramid networks for object detection (FPN).* **CVPR 2017**.
-- Vaswani, A., et al. (2017). *Attention is all you need.* **NeurIPS 2017**.
+## 2. 训练设计与验证方法
 
-### 4.4 工程与协议栈
-- **PyTorch** & **`timm`**（`convnext_atto` 轻量骨干迁移）
-- **ONNX / ONNX Runtime**（opset-17 三图拆分与 INT8 动态量化）
-- **Rust `ort`**（无 GIL 生产推理后端，`--features onnx`）
-- **Model Context Protocol (MCP)**（`perception_observe` 分层感知工具接口）
+### 2.1 数据与监督信号
+
+- **静态图像。** 训练脚本从缓存读取图像和 `h1`、`h3`、`h7` 三组参考图，并混入程序生成的简单版面。静态验证将各步的显著性预测与同一幅 `h7` 参考图比较。
+- **合成平移。** [平移缓存脚本](../adapters/build_true_pan_cache.py)按设定轨迹移动裁剪窗口，对每个新视图重新计算教师显著性图。场景相对运动的单位方向可由窗口轨迹确定，显著性仍采用教师预测。
+- **自然视频。** [视频缓存脚本](../adapters/bilibili_video_stream.py)从视频中抽帧，将[双教师模型](../adapters/saliency_teacher.py)的预测与相邻帧亮度变化信息组合。教师模型包括 DeepGaze IIE 和 `v8_pro`。帧差可能同时反映物体运动、镜头运动与光照变化。
+- **局部编辑与场景切换。** 训练脚本构造局部修改或从图像 A 切换至 B 的序列，用于约束输入变化后的显著性、采样位置与置信度响应。
+
+这些监督信号主要来自模型预测和合成规则。评估人类注视行为的预测能力还需使用独立采集的眼动数据。
+
+### 2.2 默认训练配置
+
+[训练入口](../adapters/train_v7_unified.py)构建 `b2_balanced`，从 v12 检查点迁移局部视觉编码器和形状匹配的部分参数。每轮默认包含 16 个循环。每个循环依次处理视频、静态图像、合成平移、局部编辑、视频和场景切换六段序列，累积梯度后执行一次 AdamW 更新。第 5 轮起，脚本按参数名称解冻部分视觉编码器参数。默认训练 12 轮。脚本为序列采样设置了固定的 Python 随机种子，未统一固定 PyTorch 参数初始化的随机种子。
+
+训练需要外部 v12 权重以及三个包含 `index.json` 和相应图像、数组的缓存目录。安装 `train` 依赖后，可在仓库根目录运行下列命令查看路径参数。
+
+```sh
+python -m adapters.train_v7_unified --help
+```
+
+| 相对于 `JIANGTUN_RUNS_DIR` 的默认路径 | 参数 | 用途 |
+| --- | --- | --- |
+| `v12_complex_fovea/best_v12_complex.pt` | `--v12-ckpt` | 参数初始化 |
+| `v13_stream/teacher_cache` | `--static-cache` | 静态样本与教师参考图 |
+| `v15_unified_field/pan_cache` | `--pan-cache` | 合成平移序列 |
+| `v14_pipelined/bili_video_cache` | `--bili-cache` | 自然视频序列 |
+| `v15_unified_field` | `--out-dir` | 最优检查点与逐轮验证记录 |
+
+### 2.3 指标与检查点选择
+
+空间相关系数（CC）为预测显著性图和参考图展平后的 Pearson 相关系数。[指标实现](../adapters/saliency_teacher.py)在中心化向量的范数乘积不超过 `1e-8` 时返回 0。视频和平移验证先在每段序列内对各帧 CC 求均值，再对序列求均值。
+
+每轮结束时，`quick_eval_v7` 在固定样本上计算下式中的指标。训练脚本保留综合得分最高的检查点。
+
+```text
+score = s1_t10 + 0.35 × max(0, s1_delta)
+      + 0.70 × pan_cc + 0.25 × max(0, pan_fcos)
+      + 0.70 × bili_cc
+```
+
+`s1_delta` 是静态第 10 步与第 1 步的 CC 之差。`pan_fcos` 从第 2 帧起计算空间平均方向与给定平移方向的余弦相似度。尽管部分缓存使用 `blind` 键名，这些样本参与了检查点选择，应按验证集解释。
+
+## 3. 历史对照与复核
+
+### 3.1 四种模型的五组实验
+
+下表保留原报告的 `b2_balanced` 对照结果。v4 采用残差更新，v5 将感知与状态更新分阶段处理，v6 采用双线程流水线及显式状态调整规则，v7 使用统一递归状态。v12 是 v7 的参数迁移来源。当前仓库仅提供 v7 的 Python 模型实现。
+
+| 条件与指标 | v4 | v5 | v6 | v7（12 轮） |
+| --- | ---: | ---: | ---: | ---: |
+| S1 静态，CC 第 1 步 → 第 10 步 | 0.6400 → 0.7124 | 0.6544 → 0.6880 | 0.6824 → 0.7342 | 0.6331 → 0.6583 |
+| S1 静态，CC 变化量 | +0.0724 | +0.0336 | +0.0518 | +0.0252 |
+| S1 静态，第 10 步 `clarity` | 0.0173 | 0.0854 | 0.1087 | 0.1173 |
+| S2 合成平移，CC 均值 / 最低值 / 后段均值 | 0.5819 / 0.4881 / 0.6411 | 0.5630 / 0.4948 / 0.6098 | 0.5868 / 0.5434 / 0.6125 | 0.6147 / 0.5525 / 0.6571 |
+| S3 场景切换，单独输入 B → 从 A 切换至 B 的首帧 CC | 0.6252 → 0.6631 | 0.6451 → 0.6250 | 0.6925 → 0.6816 | 0.6166 → 0.6067 |
+| S3 场景切换，前后 `clarity` | 0.0184 → 0.0182 | 0.0533 → 0.0290 | 0.0624 → 0.0137 | 0.0684 → 0.0749 |
+| S4 局部编辑，平均命中步数 / 两步内命中率 / 编辑后 CC | 5.42 / 25% / 0.4460 | 1.92 / 100% / 0.8153 | 1.50 / 100% / 0.8754 | 2.00 / 83.3% / 0.7665 |
+| S5 自然视频，CC 均值 / 最低值 / 高运动子集均值 | 0.6780 / 0.6301 / 0.6413 | 0.6321 / 0.5932 / 0.5956 | 0.8119 / 0.7584 / 0.7828 | 0.7811 / 0.7483 / 0.7789 |
+
+v7 在 S2 的平均 CC 比 v6 高 0.0279，在 S1 第 10 步和 S5 则分别低 0.0759 和 0.0308。S3 中 v7 切换后首帧的 CC 比独立输入 B 低 0.0099，`clarity` 同时上升。原报告记录的 v7 方向余弦相似度为静态 +0.0236、平移 +0.0136，均接近零。仅凭显著性 CC 无法判断方向估计是否准确。
+
+### 3.2 复核范围与限制
+
+使用第 12 轮 v7 检查点和本地缓存，在 CPU 上以 PyTorch 2.14.1、timm 1.0.32 运行 `quick_eval_v7`。静态样本共 16 幅，合成平移和自然视频各 12 段，每段 12 帧。静态第 10 步 CC 为 0.6583，平移和视频平均 CC 分别为 0.6147 与 0.7811，均与表中结果一致。静态第 1 步 CC 为 0.6330，与历史记录相差 0.0001。各项指标独立舍入。
+
+本次复核未重新训练模型，也未重跑旧版本、S3、S4 或计时实验。仓库不包含原始样本、检查点和完整的跨版本评测程序。S2 后段窗口、S4 命中判据和 S5 高运动阈值缺少完整定义。现有结果未报告多次独立训练的方差或置信区间，无法据此判断差异的统计显著性或单个模块的因果贡献。
+
+历史 CPU 顺序推理记录为 v6 每帧 34.79 ms、v7 每帧 25.96 ms，后者耗时低约 25.4%。同次 v7 双线程记录为每帧 32.65 ms，高于顺序执行。缺少完整硬件、线程配置、预热和重复计时信息，部署时需在目标环境中重新测量。
+
+模型不接收文本任务条件。显著性图上采样到原始分辨率后仍受 32 × 32 网格限制，密集版面中的相邻小目标可能落入同一单元。
+
+## 4. 相关研究
+
+以下文献提供研究背景。本文报告的数值来自项目内的实验记录。
+
+- **视觉注意与预测编码。** Itti 等（1998），*A Model of Saliency-Based Visual Attention for Rapid Scene Analysis*，IEEE TPAMI。Rao 与 Ballard（1999），*Predictive Coding in the Visual Cortex*，Nature Neuroscience。Krauzlis 等（2013），*Superior Colliculus and Visual Spatial Attention*，Annual Review of Neuroscience。
+- **显著性数据与建模。** Jiang 等（2015），*SALICON: Saliency in Context*，CVPR。Fosco 等（2020），*Predicting Visual Importance Across Graphic Design Types*，ECCV。*DeepGaze IIE: Calibrated Prediction in and out-of-Domain for State-of-the-Art Saliency Modeling*（2021），ICCV。
+- **递归视觉模型。** Mnih 等（2014），*Recurrent Models of Visual Attention*，NeurIPS。Ballas 等（2016），*Delving Deeper into Convolutional Networks for Learning Video Representations*，ICLR。
+- **特征提取与融合。** Lin 等（2017），*Feature Pyramid Networks for Object Detection*，CVPR。Vaswani 等（2017），*Attention Is All You Need*，NeurIPS。Liu 等（2022），*A ConvNet for the 2020s*，CVPR。

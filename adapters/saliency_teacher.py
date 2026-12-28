@@ -1,13 +1,8 @@
-"""Dual-teacher saliency distillation for wild internet graphic designs.
+"""Generate saliency targets from two models and optional layout annotations.
 
-Combines:
-1. ``DeepGaze IIE`` (gold-standard human fixation predictor, strong on faces,
-   eyes, foreground subjects, and dramatic visual tension) running on CUDA.
-2. Frozen ``v8_pro`` graphic-design model (ONNX, trained on MIT Imp1k + Aalto
-   UEyes + PKU-PosterLayout CN posters, strong on typography, UI chrome, and
-   commercial graphic layouts).
-3. Optional normalized text/title bounding-box prior from PSD/layout metadata
-   (``Poster100K``, ``GenPoster100K``, ``Crello``).
+Combine DeepGaze IIE and a frozen v8_pro design model with an optional
+spatial prior derived from text bounding boxes. The resulting maps are
+model predictions, which may differ from measured fixation distributions.
 """
 
 from __future__ import annotations
@@ -180,7 +175,7 @@ def _load_deepgaze_iie(device: Any) -> Any:
 
 
 class DualSaliencyTeacher:
-    """Zero-gradient dual teacher producing pseudo-GT heatmaps for wild designs."""
+    """Generate saliency targets for design images with two frozen models."""
 
     def __init__(
         self,

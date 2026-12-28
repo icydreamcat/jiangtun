@@ -1,8 +1,7 @@
-"""Build True-GT Smooth Camera Pan cache (fixes cropped-GT centerbias distortion).
+"""Generate synthetic camera pans with per-frame saliency targets.
 
-Generates 12-frame smooth panning clips (0.80x0.80 sliding viewport, zero black
-borders, varied pan directions with exact normalized velocity `(vx, vy)`), and
-runs `DualSaliencyTeacher.distill(cur)` FRESHLY on every cropped viewport frame!
+The crop trajectory determines the direction of apparent image motion.
+The teacher predicts a separate saliency distribution for each crop.
 """
 
 from __future__ import annotations

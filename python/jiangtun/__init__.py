@@ -1,4 +1,4 @@
-"""Jiangtun v7 — Unified Spatiotemporal Field biomimetic visual perception package."""
+"""Jiangtun v7 for recurrent visual saliency prediction in images and frame sequences."""
 
 __version__ = "0.2.0"
 

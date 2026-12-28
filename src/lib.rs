@@ -262,7 +262,7 @@ pub struct TemporalHorizons {
     pub h7s: Vec<(String, u8)>,
 }
 
-/// Real-time streaming video/motion diagnostics from the biomimetic eye.
+/// Motion diagnostics for a sequence of video frames.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MotionFeeling {
     pub status: String,

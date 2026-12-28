@@ -1,15 +1,10 @@
-"""Jiangtun-Stream v7: Self-Contained Unified Spatiotemporal Field.
+"""Recurrent saliency prediction with global and local image features.
 
-Zero imports from legacy modules (`stream_v4`, `fovea_model`, `v2_model`) and
-zero hand-coded physics rules inside `forward`.
-
-- **ONE unified latent field `h_t [B, 64, 32, 32]`** evolves continuously via
-  multi-scale dilated spatial mixer + ConvGRU + global 8x8 self-attention.
-- Static design visual flow AND dynamic video motion trend share the SAME
-  learned direction trend field `flow_vec [B, 2, 32, 32]`.
-- Independent `EyeSensor` and `UnifiedFieldCore` communicate strictly through
-  immutable snapshots (`UnifiedPerceptPacket` forward, `FieldFeedback` backward)
-  with zero shared mutable memory.
+The v7 field updates one hidden tensor of shape `[B, C, 32, 32]` using
+dilated convolutions, convolutional gates and attention on an 8 x 8 grid.
+The channel count C depends on the model tier. A separate five-channel
+feedback map conditions the next sampling decision. The direction head
+uses the same two channels for static images and video frames.
 """
 
 from __future__ import annotations
@@ -100,7 +95,7 @@ def get_stream_tier(tier: str) -> StreamTierConfig:
 
 
 # ---------------------------------------------------------------------------
-# Self-Contained Pure-NumPy / PIL Geometry & Window Helpers
+# Image geometry and coordinate transforms
 # ---------------------------------------------------------------------------
 
 
@@ -213,7 +208,7 @@ def paste_stream_fovea_np(
     lb_boxes: Sequence[tuple[float, float, float, float]],
     grid: int = STREAM_SAL_GRID,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pure-NumPy fovea patch splat into `[B, C, grid, grid]` canvas + mask."""
+    """Place local features on the global grid and return a coverage mask."""
     b, c, _, _ = f_fov.shape
     canvas = np.zeros((b, c, grid, grid), dtype=np.float32)
     mask = np.zeros((b, 1, grid, grid), dtype=np.float32)
@@ -233,13 +228,13 @@ def paste_stream_fovea_np(
 
 
 # ---------------------------------------------------------------------------
-# Immutable Pipelined Snapshots (Zero Shared Mutable Memory)
+# Data exchanged between pipeline stages
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class FieldFeedback:
-    """Immutable read-only async feedback snapshot published by Brain."""
+    """Feedback from the latest completed field update."""
 
     frame_id: int
     feedback_map: np.ndarray  # [5, 32, 32], read-only
@@ -247,7 +242,7 @@ class FieldFeedback:
 
 @dataclass(frozen=True)
 class UnifiedPerceptPacket:
-    """Immutable percept packet passed from Eye to Brain (zero aliasing)."""
+    """Encoded frame and local features for the recurrent update."""
 
     frame_id: int
     orig_wh: tuple[int, int]
@@ -275,7 +270,7 @@ def argmax_gaze_to_boxes_np(
     ret_size: int = V7_RET_SIZE,
     crop_frac: float = 0.26,
 ) -> tuple[tuple[float, float], tuple[float, float, float, float], tuple[float, float, float, float]]:
-    """Pure argmax decoder of the model's learned gaze logits (zero heuristics)."""
+    """Select the highest-scoring location in the image region and compute crop bounds."""
     g_map = np.asarray(gaze_logits_32, dtype=np.float32)
     if g_map.ndim == 3:
         g_map = g_map[0]
@@ -318,7 +313,7 @@ def argmax_gaze_to_boxes_np(
 
 
 def build_stream_v7_net(tier: str = "b2_balanced", pretrained: bool = False) -> Any:
-    """Construct `JiangtunUnifiedV7`: pure neural Unified Spatiotemporal Field."""
+    """Construct the v7 recurrent field model for a specified tier."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -610,7 +605,7 @@ def build_stream_v7_net(tier: str = "b2_balanced", pretrained: bool = False) -> 
 
 
 def migrate_v12_to_v7(model_v7: Any, v12_ckpt_path: Path | str) -> dict[str, Any]:
-    """Strictly migrate `v12_complex_fovea` vision core + compatible `sal_head`."""
+    """Load the v12 visual encoder and compatible auxiliary parameters."""
     import torch
 
     ckpt_p = Path(v12_ckpt_path)
@@ -651,7 +646,7 @@ def make_feedback_from_out(frame_id: int, out: dict[str, Any]) -> FieldFeedback:
 
 
 class PipelinedUnifiedRuntime:
-    """True 2-thread concurrent Eye->Brain runtime with zero shared mutable tensors."""
+    """Run image encoding and recurrent updates in separate threads."""
 
     def __init__(self, model: Any, device: Any = "cpu", max_queue: int = 2) -> None:
         import torch

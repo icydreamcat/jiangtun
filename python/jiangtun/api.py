@@ -1,4 +1,4 @@
-"""Standard model-package API for Jiangtun v7 (Unified Spatiotemporal Field)."""
+"""Image inference, streaming sessions and ONNX export for Jiangtun v7."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ class JiangtunConfig:
 
 @dataclass
 class FrameObservation:
-    """Standard per-frame output returned by `predict` / `stream.step` / `predict_video`."""
+    """One observation from a stream or an image trajectory."""
 
     frame_id: int
     saliency: np.ndarray  # [H, W] normalized probability map in original aspect ratio
@@ -137,7 +137,7 @@ class FrameObservation:
 
 @dataclass
 class ImageObservation:
-    """Standard static-image multi-tick observation."""
+    """Trajectory and final observation for repeated updates on one image."""
 
     final: FrameObservation
     trajectory: list[FrameObservation]
@@ -226,7 +226,7 @@ class JiangtunStreamSession:
 
 
 class JiangtunModel:
-    """Standard model wrapper for Jiangtun v7 (Unified Spatiotemporal Field)."""
+    """Recurrent saliency model. Use `from_pretrained` to load trained weights."""
 
     def __init__(self, config: JiangtunConfig | None = None, *, _net: Any = None) -> None:
         self.config = config or JiangtunConfig()
@@ -291,6 +291,12 @@ class JiangtunModel:
         return ImageObservation(final=traj[-1], trajectory=traj, gaze_path=[o.gaze_xy for o in traj])
 
     def predict_video(self, frames: Iterable[ImageInput], *, pipelined: bool = False) -> list[FrameObservation]:
+        """Materialize all frames and return observations in input order.
+
+        In pipelined mode the confidence map is filled with the mean confidence
+        and the crop box spans the full frame. Use sequential mode for both
+        spatial measurements.
+        """
         pils = [_to_pil_rgb(f) for f in frames]
         if not pils:
             return []

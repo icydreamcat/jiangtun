@@ -1,10 +1,7 @@
-"""Direct-port Bilibili real video stream cache builder (zero proxy traffic, zero MP4 retention).
+"""Construct a video frame cache and saliency targets from Bilibili clips.
 
-Fetches public Bilibili popular videos using `urllib.request.ProxyHandler({})`
-(domestic direct port only!), seeks directly into a mid-video offset via
-`ffmpeg` HTTP range requests (12 continuous frames at 3 fps, 512px width),
-computes dynamic saliency teacher targets (`DeepGaze IIE + v8_pro` blended with
-frame-to-frame motion energy), and deletes any temporary frames immediately.
+The adapter samples frames with ffmpeg and combines teacher saliency
+predictions with inter-frame luminance differences.
 """
 
 from __future__ import annotations
@@ -231,7 +228,7 @@ def main() -> int:
 
                     dg = teacher.distill(pil)
                     dg_sal = normalize_prob_map(dg["fused_prob"].astype(np.float32))
-                    # Motion-weighted blend: moving clips highlight active objects, static shots stay pure DeepGaze
+                    # Blend the two-model saliency target with a normalized frame-difference map.
                     w_mot = float(np.clip(mot_mag / 0.12, 0.0, 1.0)) * 0.18
                     dyn_sal = normalize_prob_map((1.0 - w_mot) * dg_sal + w_mot * normalize_prob_map(mot_map))
 

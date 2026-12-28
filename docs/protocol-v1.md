@@ -1,69 +1,123 @@
 # JIANGTUN v1 观察协议
 
-> **状态：ACTIVE SPEC**
-> 适用范围：`jiangtun` Rust crate、L0–L3 状态升级、方面切片载荷与合成评测基线。
+本协议定义 Rust 库如何将渲染帧和图层信息转换为区域级观察结果，并在文档修订之间记录差量。对应实现为 [`src/lib.rs`](../src/lib.rs)，`PERCEPTION_SCHEMA_VERSION` 为 1。Python v7 返回的 `FrameObservation` 使用[另一套字段](../README.md)。
 
-## 1. 静态系统提示图例（5 行）
+## 1. 观察过程
 
-```text
-Driver: L=亮度/尺度  C=色度跳出  K=边缘/结构对比  M=时序运动
-Zone:   9宫格 TL|TC|TR|ML|MC|MR|BL|BC|BR（可作 id@ZONE 后缀）
-Flags:  !HIJ=山脉路径劫持  !CLUT=过度拥挤  !CLIP=裁切/越界  !OCC=遮挡
-        !LOWC=低对比  !TINY=过小元素  !EMPTY=空白/缺失  !ASSET=资产异常
-Policy: 按 aspects 切片返回，默认不内联图像；仅在 L3 按需解锁原图/ROI。
+1. 调用方构造 `PerceptionInput`，提供画布规格、投影后的图层边界、文档修订号、RGBA 像素及帧尺寸。可选的 `MountainExpectation` 表示预期的区域浏览顺序。
+2. `PerceptionPort::observe` 生成 `PerceptionSnapshot`，记录区域权重、预测浏览顺序及相关统计量。默认的 `ClassicalPerceptionBackend` 使用亮度、色度和结构信息。预测顺序是模型对区域的排序，不能当作受试者的眼动记录。
+3. `ObservationStore::record_and_decide` 比较相邻快照，结合请求模式与严重质量问题数量确定观察级别。`doc_revision` 由调用方提供，`obs_version` 由观察存储分配。
+4. `format_aspect_payload` 根据请求字段生成紧凑 JSON。完整快照、级别决策和紧凑 JSON 是三种不同的数据结构。
+
+以下示例在连续两次输入相同的情况下验证自动模式的级别变化。两次均写入快照，未使用缓存。
+
+```rust
+use jiangtun::{
+    CanvasSpec, ClassicalPerceptionBackend, ObservationStore, PerceptionInput,
+    PerceptionPort, format_aspect_payload, parse_aspects,
+};
+
+fn main() -> jiangtun::Result<()> {
+    let rgba = [16, 16, 16, 255].repeat(64 * 64);
+    let input = PerceptionInput {
+        canvas: CanvasSpec { width: 64, height: 64, background: "#101010".into() },
+        layers: &[],
+        doc_revision: 1,
+        rgba: &rgba,
+        width: 64,
+        height: 64,
+        mountain: None,
+    };
+    let mut store = ObservationStore::new();
+    let aspects = parse_aspects(None)?;
+    for level in ["L2", "L0"] {
+        let snapshot = ClassicalPerceptionBackend.observe(&input)?;
+        let decision = store.record_and_decide(snapshot, "auto", 0)?;
+        assert_eq!(decision.level, level);
+        let snapshot = store.latest().unwrap();
+        println!("{}", format_aspect_payload(&decision, snapshot, &aspects, None, false));
+    }
+    Ok(())
+}
 ```
 
-## 2. Aspect 切片表与紧凑示例
+## 2. 观察级别与优先级
 
-| aspect | 职责 | 紧凑 JSON 示例 |
-|---|---|---|
-| `gaze` | 预测注视顺序、`weight%` 与主驱动因子 | `{"gaze":[["title@TC",62,"L"],["cta@BR",24,"C"]]}` |
-| `color` | 显著色度/对比与灰阶关系摘要 | `{"color":{"temp":"warm","sat":72,"dom":[["#FF3311",60]],"pop":["cta"],"clash":[]}}` |
-| `hierarchy` | 层级梯队与山脉路径对齐结果 | `{"hierarchy":{"tiers":[["title"],["cta"]],"sep":61,"flat":[]}}` |
-| `density` | 区域拥挤度与留白比例 | `{"density":{"info":34,"clutter":18,"crowded":[],"quiet":["BL","BR","TR"]}}` |
-| `qa` | 确定性引擎约束告警（裁切/遮挡/越界） | `{"qa":{"ok":true,"criticalCount":0,"flags":["!HIJ:decor>title"]}}` |
-| `motion` | 帧间注意力迁移与时序突出度（v1.5 预留） | `{"motion":{"status":"static_frame","segs":[]}}` |
+`mode` 接受 `auto`、`l1`、`l2`、`l3`。实现按下表从上至下判断，采用第一条满足的规则。表中的 `snapshot` 和 `delta` 指 `ObservationDecision` 内部字段。
 
-## 3. L0–L3 状态规则与逐修订缓存复用
+| 级别 | 判定条件 | 决策内容 | `wake` |
+| --- | --- | --- | --- |
+| L3 | 显式请求 `l3`，或自动模式下存在严重质量问题或预期顺序反转 | 首次观察携带快照，已有历史时携带差量，可附 `roi_hint` | `true` |
+| L2 | 首次观察、显式请求 `l2`、已累计 5 次 L1，或区域增删数量超过阈值 | 完整快照，重置 L1 计数 | `true` |
+| L0 | 自动模式下，区域权重差量为空，无增删，预测浏览顺序及其与预期顺序的对齐结果均未变 | 省略快照和差量 | `false` |
+| L1 | 其余情况，包括未触发 L2 的显式 `l1` 请求 | 相对于前一观察版本的差量 | `true` |
 
-| 级别 | 触发条件 | 返回载荷 | 是否唤醒代理 |
-|---|---|---|---|
-| **L0** | 同一 `(doc_revision, mountain_hash)` 缓存命中，或无显著感知变化 | 仅返回版本与复用标记 | 否 |
-| **L1** | 区域权重/位置出现轻微变化且未改变主次顺序 | 仅追加相对 `base_version` 的结构 `delta` | 可选（低优先级） |
-| **L2** | 主注视点变化、拓扑大幅变化或首次观察 | 返回按 `aspects` 切片的完整紧凑 JSON | 是 |
-| **L3** | 山脉反转、严重 QA 问题或显式 `mode: "l3"` 请求 | 附带可选 `roi_hint` 并升级检查 | 是 |
+- **权重差量。** 对同一标识符的区域计算当前权重减去前次权重，四舍五入到小数点后四位。绝对值至少为 0.015 时计入差量。新增与删除的区域分别记录。
+- **区域增删。** 设上一版本的区域数为 `N`。当 `N > 0` 且新增数与删除数之和大于 `floor(0.5 × N)` 时，触发 L2。浏览顺序改变本身不会强制触发 L2。
+- **预期顺序反转。** 预测首位与预期首位不一致，且顺序相关系数小于 0，两个条件须同时满足。严重质量问题由调用方传入的 `critical_qa_count > 0` 表示。
+- **候选检查区域。** L3 优先选择顺序偏移最大且能匹配到的区域，否则选择权重最高的区域。`roi_hint` 沿用快照的归一化 `[x, y, w, h]`，没有候选区域时为空。
 
-缓存原则：
-- 按 `(doc_revision, mountain_hash)` 复用最近快照；未发生修订时直接命中缓存。
-- 历史观察保持前缀稳定，优先追加 L1 差量；周期性 L2 快照防止状态漂移。
-- 默认载荷无像素坐标（不包含 `bbox`），仅在 L3 或 `debug=true` 时提供定位信息。
+`wake` 供宿主决定是否继续处理。`format_aspect_payload` 不会自动加入 `roi_hint`、原图或图像句柄。宿主应用可在此基础上另行定义图像访问流程。
 
-## 4. 统一联合架构与渐进训练路线
+## 3. 紧凑 JSON
 
-### 核心架构原则：Unified Joint Forward, Sliced Readout
+`parse_aspects` 接受字符串或字符串数组，去除首尾空白，按 ASCII 小写归一化并去重。未提供参数、传入 `null` 或空数组时，默认选择 `gaze`。未知名称和非字符串数组元素会返回错误。
 
-亮度、色度、密度/杂乱度与时序运动在**同一套共享感知主干**内联合前向计算，共同塑造单一注意力场（attention field）。暴露的各个 aspects（`gaze` / `color` / `hierarchy` / `density` / `motion`）只是该联合表征上的轻量单向量投影/切片读出，而非彼此割裂、孤立训练的子工具。
+公共字段为 `v`（观察版本）、`lvl`（级别）、`wake`（是否建议继续处理）和 `flags`（合并去重后的标记）。L1 另含 `b`（基准观察版本）。下面是两次连续响应的格式示例，数值仅用于说明编码。
 
-### 渐进联合课程（Progressive Joint Curriculum）
-
-1. **Stage 1 — 灰阶 / Notan 注视力学**（`python/jiangtun/train.py --stage notan`）：聚焦尺度、亮度对比、空间层级与高频噪声不变性，建立稳固的 Notan 灰阶注意力底座。
-2. **Stage 2 — 解冻并注入色度调制**（`python/jiangtun/train.py --stage color --resume <stage1-best.pt>`）：联合微调主干，配合回放样本学习色度（chroma）如何偏移或劫持 Notan 灰阶注视顺序。
-3. **Stage 3 — 注入密度/杂乱度与真实版面**：引入多元素真实版面，联合校准 `color` / `hierarchy` / `density` 切片读出。
-4. **Stage 4 — 注入时序运动调制**：接入轻量 ConvGRU 时序模块，补齐 `motion` aspect 与动态镜头注意力迁移预测。
-
-> 经典确定性基线 `classical-v0`（CPU 全局背景对比 + 对立色 + 结构张量显著性）持续作为协议闭环、缓存命中与合成评测的参照锚点。
-
-## 5. 合成评测与训练命令（输出到外部目录）
-
-```powershell
-# 仅生成 specs.json，不启动引擎
-python adapters/ude_synth.py --dry-run --out <external-out-dir> --count 18
-
-# 连接 ude mcp --stdio 执行渲染、观察与评测
-python adapters/ude_synth.py --ude <path-to-ude-exe> --out <external-out-dir> --count 36 --seed 42
-
-# Stage 1 Notan 训练并导出 ONNX
-python python/jiangtun/train.py --stage notan --train-jsonl <train.jsonl> --val-jsonl <val.jsonl> --out-dir <runs-dir> --export-onnx
+```json
+[
+  {"v":1,"lvl":"L2","wake":true,"flags":[],"gaze":[["title",60,"L"],["button",40,"C"]]},
+  {"v":2,"lvl":"L1","wake":true,"b":1,"flags":[],"d":{"title":-3,"button":3},"gaze":["title","button"]}
+]
 ```
 
-> 生成的图片、`specs.json`、`dataset.jsonl`、`eval_summary.json`、`*.pt` 与 `*.onnx` 必须写入仓库外目录或保持被 `.gitignore` 忽略。
+### 3.1 区域浏览顺序
+
+当 `debug=false` 时，`gaze` 的数据类型取决于级别。
+
+| 级别 | `gaze` 的表示 |
+| --- | --- |
+| L0 | 字符串 `"same"` |
+| L1 | 当前区域标识符序列。另附 `d`，将区域权重变化乘以 100 后取整，单位为百分点 |
+| L2、L3 | 按预测顺序排列的 `[区域标识符, 权重百分数, 主导因素]` 数组 |
+
+经典后端的 `L`、`C`、`K` 分别表示亮度、色度与结构对比。对以 `hotspot-` 开头且有分区信息的标识符，完整行可附加 `@ZONE`。九宫格从上到下依次为 `TL/TC/TR`、`ML/MC/MR`、`BL/BC/BR`。
+
+存在顺序对齐结果时，完整行可附 `mtn`。首位匹配且顺序相关系数至少为 0.99 时，`mtn.ok` 为真。`mtn.miss` 可记录首位差异和偏移最大的区域。L1 只在未达到上述匹配条件时附加该摘要。
+
+`debug=true` 会加入 `debugSnapshot`，并在请求 `gaze` 时输出完整行。调试快照可包含区域边界。其余观察项按请求单独生成，即使级别为 L0 也可以读取。
+
+### 3.2 其他观察项
+
+| 名称 | 字段及含义 |
+| --- | --- |
+| `color` | `temp` 色温类别、`sat` 饱和度摘要、`dom` 主色与占比、`pop` 突出区域、`clash` 冲突色对 |
+| `hierarchy` | `tiers` 权重层级、`sep` 分离程度、`flat` 区分度较低的区域对 |
+| `density` | `info` 信息密度、`clutter` 拥挤程度、`crowded` 拥挤区域、`quiet` 低密度分区 |
+| `qa` | `ok`、`criticalCount`、`flags` 来自外部质量报告。未提供报告时默认为 `true`、0 和空列表 |
+| `motion` | 可用时返回 `status`、`delta`、`whiplash`、`moving`、`unread`、`deadZone`、`saccades`。缺失时返回 `{"status":"static_frame","segs":[]}` |
+| `horizons` | `1s`、`3s`、`7s` 分别给出各时间范围内的区域与权重百分数。缺失时返回 `{"status":"unavailable"}` |
+
+### 3.3 诊断标记
+
+| 来源 | 标记及解释 |
+| --- | --- |
+| 顺序对齐 | `!HIJ:预测>预期` 表示首位不一致。总体首位匹配但 1 秒首位不同且其权重至少为 15% 时，生成 `!1S_MISS:预测>预期` |
+| 密度 | `clutter` 至少为 35 时，对最多两个拥挤区域生成 `!CLUT:id` |
+| 运动 | `whiplash` 至少为 45 时生成 `!WHIPLASH`。另可报告最多两个 `!UNREAD:id` 及 `!DEAD_ZONE` |
+| 外部质量报告 | `!CLIP` 裁切或严重越界、`!OCC` 遮挡、`!LOWC` 文字对比度低、`!TINY` 文字过小、`!EMPTY` 图层几何为空、`!ASSET` 资源缺失 |
+
+顶层 `flags` 合并感知标记与质量标记。`qa.flags` 仅包含质量报告产生的标记。标记数量不等同于触发 L3 的严重问题数量。
+
+## 4. 缓存与历史
+
+每次成功调用 `record_and_decide` 都会分配新版本，包括判定为 L0 的观察。存储保留最近 16 个快照。`diff(from, to)` 优先按观察版本查找，找不到时再按文档修订号查找最近的匹配快照。
+
+调用方可通过 `set_cache_key` 保存最近的 `(doc_revision, mountain_hash)`。`cached_for` 只在这个键匹配时返回最新快照。直接复用缓存不会推进观察版本，响应级别由调用方处理。修改预期顺序后，应使用更新后的 `mountain_hash` 查询。
+
+## 5. 可选 ONNX 后端
+
+启用 `onnx` 特性后，[`OnnxPerceptionBackend`](../src/onnx.rs) 使用 `libloading` 动态加载 ONNX Runtime 的 C API 版本 17。`load` 接受运行库路径和兼容的单文件模型或三图模型目录。三图目录包含 `jiangtun-fovea-periph.onnx`、`jiangtun-fovea-patch.onnx` 和 `jiangtun-fovea-cortex.onnx`。这些输入输出约定与 [Python v7 的 ONNX 图](ARCHITECTURE.md)不同。
+
+运行 `cargo test --features onnx` 时，只有同时配置 `ORT_DYLIB_PATH` 和 `UDE_JIANGTUN_ONNX` 才会执行实际模型加载与推理。前者指向运行库文件，后者指向兼容模型。缺少任一变量时，相关测试会提前返回。
