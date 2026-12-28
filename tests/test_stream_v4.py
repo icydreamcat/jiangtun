@@ -33,6 +33,7 @@ def _prep_frame(pil_rgb: Image.Image, periph_size: int) -> tuple[torch.Tensor, t
 
 class TestStreamV4(unittest.TestCase):
     def test_tiny_stream_v4_loop_budget_and_surprise(self) -> None:
+        torch.manual_seed(0)
         cfg = get_stream_tier("tiny")
         model = build_stream_v4_net("tiny").eval()
         n_params = sum(p.numel() for p in model.parameters())

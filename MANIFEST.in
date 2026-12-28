@@ -1,0 +1,10 @@
+include README.md LICENSE-MIT LICENSE-APACHE
+include docs/ARCHITECTURE.md docs/protocol-v1.md
+recursive-include python/jiangtun *.py
+prune adapters
+prune target
+prune datasets
+prune runs
+prune out
+prune output
+global-exclude *.pt *.pth *.onnx *.npz *.mp4 *.avi *.pyc __pycache__

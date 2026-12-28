@@ -1,5 +1,14 @@
-"""Jiangtun-Net pure-NumPy helpers and lazy-PyTorch curriculum training API."""
+"""Jiangtun biomimetic visual perception model package (`v0.2.0`)."""
 
+__version__ = "0.2.0"
+
+from .api import (
+    FrameObservation,
+    ImageObservation,
+    JiangtunConfig,
+    JiangtunModel,
+    JiangtunStreamSession,
+)
 from .train import (
     DRIVER_TO_IDX,
     IDX_TO_DRIVER,
@@ -18,6 +27,12 @@ from .train import (
 )
 
 __all__ = [
+    "__version__",
+    "FrameObservation",
+    "ImageObservation",
+    "JiangtunConfig",
+    "JiangtunModel",
+    "JiangtunStreamSession",
     "DRIVER_TO_IDX",
     "IDX_TO_DRIVER",
     "build_arg_parser",
