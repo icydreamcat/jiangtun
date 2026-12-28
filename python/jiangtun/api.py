@@ -103,6 +103,26 @@ class FrameObservation:
             )
         return out
 
+    def render_heatmap(self, image: ImageInput, *, alpha: float = 0.55) -> Image.Image:
+        """Overlay a peak-normalized color heatmap on `image` (optional visualization post-processor).
+
+        This is a deterministic NumPy/PIL helper external to the Jiangtun neural core.
+        """
+        base = _to_pil_rgb(image)
+        w, h = base.size
+        m = np.maximum(np.asarray(self.saliency, dtype=np.float32), 0.0)
+        if m.shape != (h, w):
+            m = np.asarray(Image.fromarray(m, mode="F").resize((w, h), Image.BILINEAR), dtype=np.float32)
+        mx = float(m.max())
+        norm = (m / mx) if mx > 1e-8 else np.zeros_like(m)
+        r = np.clip(1.5 - np.abs(4.0 * norm - 3.0), 0.0, 1.0)
+        g = np.clip(1.5 - np.abs(4.0 * norm - 2.0), 0.0, 1.0)
+        b = np.clip(1.5 - np.abs(4.0 * norm - 1.0), 0.0, 1.0)
+        cmap = np.stack([r, g, b], axis=-1) * 255.0
+        base_f = np.asarray(base, dtype=np.float32)
+        mask = (norm[..., None] ** 0.7) * float(np.clip(alpha, 0.0, 1.0))
+        return Image.fromarray(np.clip(base_f * (1.0 - mask) + cmap * mask, 0.0, 255.0).astype(np.uint8), mode="RGB")
+
     def to_dict(self, top_k: int = 5) -> dict[str, Any]:
         mv = self.flow.mean(axis=(1, 2))
         return {
@@ -138,6 +158,10 @@ class ImageObservation:
     @property
     def clarity(self) -> float:
         return self.final.clarity
+
+    def render_heatmap(self, image: ImageInput, *, alpha: float = 0.55) -> Image.Image:
+        """Overlay the final tick's saliency heatmap on `image` (optional visualization helper)."""
+        return self.final.render_heatmap(image, alpha=alpha)
 
     def to_dict(self, top_k: int = 5) -> dict[str, Any]:
         return {

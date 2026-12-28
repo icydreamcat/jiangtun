@@ -44,10 +44,17 @@ class TestJiangtunAPI(unittest.TestCase):
         obs_np = model.predict(np.asarray(pil), ticks=2)
         self.assertEqual(obs_np.saliency.shape, (240, 320))
 
+        hm = obs.render_heatmap(pil)
+        self.assertIsInstance(hm, Image.Image)
+        self.assertEqual(hm.mode, "RGB")
+        self.assertEqual(hm.size, (320, 240))
+
         sess = model.start_stream()
         f0 = sess.step(pil)
         self.assertIsInstance(f0, FrameObservation)
         self.assertEqual(f0.frame_id, 0)
+        hm0 = f0.render_heatmap(pil)
+        self.assertEqual(hm0.size, (320, 240))
 
         frames = [_sample_img(x=30 + i * 25) for i in range(6)]
         vres = model.predict_video(frames, pipelined=True)
