@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import unittest
-from pathlib import Path
 
 import torch
 from PIL import Image, ImageDraw
 
+from adapters._paths import RUNS_DIR
 from jiangtun.stream_v7_unified import (
     FEEDBACK_CH,
     STREAM_SAL_GRID,
@@ -17,7 +17,7 @@ from jiangtun.stream_v7_unified import (
     migrate_v12_to_v7,
 )
 
-V12_CKPT = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v12_complex_fovea\best_v12_complex.pt")
+V12_CKPT = RUNS_DIR / "v12_complex_fovea/best_v12_complex.pt"
 
 
 def _make_img(color: tuple[int, int, int], x: int) -> Image.Image:

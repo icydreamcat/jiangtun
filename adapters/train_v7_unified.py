@@ -29,6 +29,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw
 
+from adapters._paths import RUNS_DIR
 from adapters.saliency_teacher import normalize_prob_map, pearson_cc
 from jiangtun.stream_v7_unified import (
     FEEDBACK_CH,
@@ -46,10 +47,10 @@ from jiangtun.stream_v7_unified import (
     unletterbox_saliency_np,
 )
 
-DEFAULT_V12_CKPT = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v12_complex_fovea\best_v12_complex.pt")
-DEFAULT_STATIC_CACHE = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v13_stream\teacher_cache")
-DEFAULT_BILI_CACHE = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v14_pipelined\bili_video_cache")
-DEFAULT_V15_DIR = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v15_unified_field")
+DEFAULT_V12_CKPT = RUNS_DIR / "v12_complex_fovea/best_v12_complex.pt"
+DEFAULT_STATIC_CACHE = RUNS_DIR / "v13_stream/teacher_cache"
+DEFAULT_BILI_CACHE = RUNS_DIR / "v14_pipelined/bili_video_cache"
+DEFAULT_V15_DIR = RUNS_DIR / "v15_unified_field"
 DEFAULT_PAN_CACHE = DEFAULT_V15_DIR / "pan_cache"
 CAPACITY_B = 0.52
 

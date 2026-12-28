@@ -20,12 +20,13 @@ import numpy as np
 import torch
 from PIL import Image
 
+from adapters._paths import RUNS_DIR
 from adapters.saliency_teacher import DualSaliencyTeacher, normalize_prob_map
 from jiangtun.stream_v7_unified import STREAM_SAL_GRID as SAL_GRID
 
-DEFAULT_STATIC_CACHE = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v13_stream\teacher_cache")
-DEFAULT_DESIGN_ONNX = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v8_pro\jiangtun-v8-pro.onnx")
-DEFAULT_OUT_DIR = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v15_unified_field\pan_cache")
+DEFAULT_STATIC_CACHE = RUNS_DIR / "v13_stream/teacher_cache"
+DEFAULT_DESIGN_ONNX = RUNS_DIR / "v8_pro/jiangtun-v8-pro.onnx"
+DEFAULT_OUT_DIR = RUNS_DIR / "v15_unified_field/pan_cache"
 
 # (dx_start, dy_start, dx_end, dy_end) in [0.0, 0.20] viewport margin
 PAN_DIRECTIONS = [

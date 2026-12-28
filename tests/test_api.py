@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from adapters._paths import RUNS_DIR
 from jiangtun import (
     FrameObservation,
     ImageObservation,
@@ -17,7 +18,7 @@ from jiangtun import (
     __version__,
 )
 
-V7_CKPT = Path(r"D:\DSH_UDE\output\research\jiangtun-runs\v15_unified_field\best_v7_unified.pt")
+V7_CKPT = RUNS_DIR / "v15_unified_field/best_v7_unified.pt"
 
 
 def _sample_img(w: int = 320, h: int = 240, x: int = 80) -> Image.Image:
